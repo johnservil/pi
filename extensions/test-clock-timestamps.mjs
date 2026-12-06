@@ -16,10 +16,11 @@ const repoRoot = resolve(__dirname, "..");
 const codingAgentDir = process.env.PI_PACKAGE_DIR || join(repoRoot, "packages", "coding-agent");
 const require = createRequire(join(codingAgentDir, "package.json"));
 const { createJiti } = require("jiti");
+const packagesRoot = resolve(codingAgentDir, "..");
 const jiti = createJiti(import.meta.url, {
   alias: {
-    "@earendil-works/pi-tui": join(repoRoot, "packages", "tui", "dist", "index.js"),
-    "@earendil-works/pi-ai": join(repoRoot, "packages", "ai", "dist", "index.js"),
+    "@earendil-works/pi-tui": join(packagesRoot, "tui", "dist", "index.js"),
+    "@earendil-works/pi-ai": join(packagesRoot, "ai", "dist", "index.js"),
     "@earendil-works/pi-coding-agent": join(codingAgentDir, "dist", "index.js"),
   },
 });
@@ -28,7 +29,7 @@ const mod = await jiti.import(join(__dirname, "clock-timestamps.ts"));
 const extensionFactory = mod.default;
 assert.equal(typeof extensionFactory, "function");
 
-function harness({ hasGetThinkingExpanded = true, initialThinkingExpanded = true, initialToolsExpanded = false } = {}) {
+function harness({ hasGetThinkingExpanded = true, initialThinkingExpanded = true, initialToolsExpanded = false, tui: customTui } = {}) {
   const handlers = new Map();
   let markdownTransformer;
   let footerFactory;
@@ -103,7 +104,7 @@ function harness({ hasGetThinkingExpanded = true, initialThinkingExpanded = true
     },
     getExtensionStatuses: () => new Map(),
   };
-  const tui = { requestRender() {} };
+  const tui = customTui ?? { requestRender() {} };
   const footer = footerFactory(tui, theme, footerData);
 
   return {
@@ -191,6 +192,66 @@ function harness({ hasGetThinkingExpanded = true, initialThinkingExpanded = true
     if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevDir;
     rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// Test 3: minute-precision footer clock + footer-only render scoping
+{
+  let fullRenders = 0;
+  let componentRenders = [];
+  const h = harness({
+    tui: {
+      requestRender() {
+        fullRenders++;
+      },
+      requestComponentRender(comp) {
+        componentRenders.push(comp);
+      },
+    },
+  });
+  try {
+    const row = h.footer.render(140)[0];
+    assert.match(row, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+/, `expected HH:MM clock without seconds in: ${row}`);
+    assert.doesNotMatch(row, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/, `footer clock should not include seconds in: ${row}`);
+
+    h.triggerBranchChange();
+    assert.equal(fullRenders, 0, "targeted render must not call full requestRender()");
+    assert.equal(componentRenders.length, 1);
+    assert.equal(componentRenders[0], h.footer);
+  } finally {
+    h.dispose();
+  }
+
+  // Fallback for older TuiAltScreen builds without requestComponentRender():
+  // evicts only footerContainer from currentLayout.renderCache and calls requestViewRender().
+  let fallbackFull = 0;
+  let fallbackView = 0;
+  const chatContainer = { children: [] };
+  const footerContainer = { children: [] };
+  const renderCache = new Map([
+    [chatContainer, new Map([[140, ["chat"]]])],
+    [footerContainer, new Map([[140, ["old footer"]]])],
+  ]);
+  const h2 = harness({
+    tui: {
+      requestRender() {
+        fallbackFull++;
+      },
+      requestViewRender() {
+        fallbackView++;
+      },
+      currentLayout: { renderCache },
+    },
+  });
+  try {
+    footerContainer.children.push(h2.footer);
+    h2.triggerBranchChange();
+    assert.equal(fallbackFull, 0);
+    assert.equal(fallbackView, 1);
+    assert.equal(renderCache.has(chatContainer), true, "chatContainer must stay cached");
+    assert.equal(renderCache.has(footerContainer), false, "footerContainer must be evicted");
+  } finally {
+    h2.dispose();
   }
 }
 

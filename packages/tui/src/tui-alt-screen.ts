@@ -14,6 +14,7 @@ import {
 	getScrollViewBox,
 	getScrollViewsAt,
 	type LayoutFrame,
+	type LayoutRenderCache,
 	renderLayoutFrame,
 	type ScrollbarGeometry,
 } from "./layout.ts";
@@ -37,6 +38,7 @@ import {
 	CURSOR_MARKER,
 	compositeTuiLine,
 	dispatchMouseEvent,
+	getParentContainer,
 	type OverlayHandle,
 	retargetMouseEvent,
 	TuiBase,
@@ -1699,8 +1701,35 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const height = Math.max(1, this.terminal.rows);
 		const root = this.layoutRoot ?? this.implicitScrollView;
 		const requestViewRender = () => this.requestViewRender();
-		const reusableOutput = this.contentChanged ? undefined : this.currentLayout?.renderCache;
+		let reusableOutput: LayoutRenderCache | undefined;
+		if (this.contentChanged) {
+			reusableOutput = undefined;
+		} else if (this.dirtyComponents.size > 0 && this.currentLayout?.renderCache) {
+			const evict = new Set<Component>();
+			for (const dirty of this.dirtyComponents) {
+				let cursor: Component | undefined = dirty;
+				while (cursor) {
+					evict.add(cursor);
+					cursor = getParentContainer(cursor);
+				}
+			}
+			const filtered: LayoutRenderCache = new Map();
+			let matched = false;
+			for (const [comp, widths] of this.currentLayout.renderCache) {
+				if (evict.has(comp)) {
+					matched = true;
+				} else {
+					filtered.set(comp, widths);
+				}
+			}
+			// Only reuse the cache when at least one evicted entry matched renderCache;
+			// otherwise fall back to a full render so custom wrappers never miss updates.
+			reusableOutput = matched ? filtered : undefined;
+		} else {
+			reusableOutput = this.currentLayout?.renderCache;
+		}
 		this.contentChanged = false;
+		this.dirtyComponents.clear();
 		let nextLayout = renderLayoutFrame(root, width, height, requestViewRender, reusableOutput);
 		if (this.refreshSearch(nextLayout)) {
 			nextLayout = renderLayoutFrame(root, width, height, requestViewRender, nextLayout.renderCache);

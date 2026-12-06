@@ -1,14 +1,19 @@
-// Version: 2026-11-24.1
-// Single-row status bar with live clock (replacing token/cache clutter) and
-// per-event timestamps for Pi's TUI.
+// Version: 2026-12-06.1
+// Single-row status bar with live minute clock (replacing token/cache clutter)
+// and per-event timestamps for Pi's TUI.
 //
 // - Replaces the default footer via `ctx.ui.setFooter(...)` with one compact
-//   row: live clock, session cost, context %, think/tools state, and
-//   model/thinking (removing ↑input, ↓output, R cache-read, W cache-write,
-//   and CH cache-hit%).
+//   row: live `YYYY-MM-DD HH:MM TZ` clock, session cost, context %, think/tools
+//   state, and model/thinking (removing ↑input, ↓output, R cache-read,
+//   W cache-write, and CH cache-hit%).
+// - Ticks once per minute (aligned to the top of each minute) and scopes each
+//   clock redraw to the footer component alone (`tui.requestComponentRender`,
+//   falling back to targeted `renderCache` eviction + `requestViewRender` on
+//   older `TuiAltScreen` builds, or `tui.requestRender()` on inline/stock Pi)
+//   so long transcripts are never walked on clock ticks.
 // - Caches both session cost and `ctx.getContextUsage()` by
-//   (sessionId, leafId, entryCount, model) so scrolling and the 1-second
-//   clock tick stay O(1) instead of scanning the session on every frame.
+//   (sessionId, leafId, entryCount, model) so scrolling and clock ticks stay
+//   O(1) instead of scanning the session on every frame.
 // - Shows `think:{expanded,collapsed} • tools:{expanded,collapsed}` using
 //   `ctx.ui.getThinkingExpanded()` (johnservil/pi) with a cheap mtime-gated
 //   fallback to `settings.json`'s `hideThinkingBlock` on stock Pi.
@@ -43,8 +48,12 @@ function formatTime(d: Date): string {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
+function formatClockTime(d: Date): string {
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
 function formatClock(d: Date): string {
-  return `${formatDate(d)} ${formatTime(d)} ${tzLabel(d)}`;
+  return `${formatDate(d)} ${formatClockTime(d)} ${tzLabel(d)}`;
 }
 
 function formatEventStamp(d: Date, now: Date): string {
@@ -167,23 +176,56 @@ export default function (pi: ExtensionAPI) {
       };
       refreshFallbackThinking();
 
+      const requestFooterRender = () => {
+        const targeted = tui as typeof tui & {
+          requestComponentRender?: (component: unknown) => void;
+          requestViewRender?: () => void;
+          currentLayout?: { renderCache?: Map<unknown, unknown> };
+        };
+        if (typeof targeted.requestComponentRender === "function") {
+          targeted.requestComponentRender(footerComponent);
+          return;
+        }
+        const cache = targeted.currentLayout?.renderCache;
+        if (typeof targeted.requestViewRender === "function" && cache instanceof Map) {
+          let evicted = false;
+          for (const comp of cache.keys()) {
+            if (
+              comp === footerComponent ||
+              (comp &&
+                typeof comp === "object" &&
+                "children" in comp &&
+                Array.isArray((comp as { children: unknown[] }).children) &&
+                (comp as { children: unknown[] }).children.includes(footerComponent))
+            ) {
+              cache.delete(comp);
+              evicted = true;
+            }
+          }
+          if (evicted) {
+            targeted.requestViewRender();
+            return;
+          }
+        }
+        tui.requestRender();
+      };
+
       const scheduleTick = () => {
-        const delay = Math.max(50, 1000 - (Date.now() % 1000));
+        const delay = Math.max(50, 60_000 - (Date.now() % 60_000));
         timer = setTimeout(() => {
           refreshFallbackThinking();
-          tui.requestRender();
+          requestFooterRender();
           scheduleTick();
         }, delay);
         if (typeof timer === "object" && "unref" in timer) {
           timer.unref();
         }
       };
-      scheduleTick();
 
       const unsubBranch = footerData.onBranchChange(() => {
         cachedLeaf = undefined;
         cachedEntryCount = -1;
-        tui.requestRender();
+        requestFooterRender();
       });
 
       function getSessionSnapshot(): { cost: number; usage: ContextUsage | undefined } {
@@ -242,7 +284,7 @@ export default function (pi: ExtensionAPI) {
         return fallbackThinkingExpanded;
       }
 
-      return {
+      const footerComponent = {
         dispose() {
           if (timer !== undefined) {
             clearTimeout(timer);
@@ -328,6 +370,9 @@ export default function (pi: ExtensionAPI) {
           return lines;
         },
       };
+
+      scheduleTick();
+      return footerComponent;
     });
   }
 

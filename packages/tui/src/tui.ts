@@ -428,6 +428,13 @@ export function dispatchMouseToChildLines(
 	return undefined;
 }
 
+const parentContainers = new WeakMap<Component, Container>();
+
+/** Return the enclosing Container recorded by addChild(), if any. */
+export function getParentContainer(component: Component): Container | undefined {
+	return parentContainers.get(component);
+}
+
 /**
  * Container - a component that contains other components
  */
@@ -437,16 +444,25 @@ export class Container implements Component {
 
 	addChild(component: Component): void {
 		this.children.push(component);
+		parentContainers.set(component, this);
 	}
 
 	removeChild(component: Component): void {
 		const index = this.children.indexOf(component);
 		if (index !== -1) {
 			this.children.splice(index, 1);
+			if (parentContainers.get(component) === this) {
+				parentContainers.delete(component);
+			}
 		}
 	}
 
 	clear(): void {
+		for (const child of this.children) {
+			if (parentContainers.get(child) === this) {
+				parentContainers.delete(child);
+			}
+		}
 		this.children = [];
 	}
 
@@ -565,6 +581,8 @@ export interface TUI extends Component {
 	stop(options?: TuiStopOptions): void;
 	renderNow(force?: boolean): void;
 	requestRender(force?: boolean): void;
+	/** Request a frame that re-renders only `component` (and its ancestor Containers), reusing cached output for sibling subtrees. */
+	requestComponentRender?(component: Component): void;
 	addInputListener(listener: TuiInputListener): () => void;
 	removeInputListener(listener: TuiInputListener): void;
 	onTerminalColorSchemeChange(listener: (scheme: TerminalColorScheme) => void): () => void;
@@ -611,6 +629,12 @@ export abstract class TuiBase extends Container implements TUI {
 	 * `requestViewRender()` leaves it false, so a renderer may reuse the previous frame's output.
 	 */
 	protected contentChanged = true;
+	/**
+	 * Specific components invalidated via `requestComponentRender()` while `contentChanged` is false.
+	 * Renderers with a per-component cache (e.g. `TuiAltScreen`) evict only these components and their
+	 * ancestor `Container`s, reusing cached output for all sibling subtrees.
+	 */
+	protected dirtyComponents = new Set<Component>();
 	private immediateRenderScheduled = false;
 	private renderTimer: NodeJS.Timeout | undefined;
 	private lastRenderAt = 0;
@@ -1143,6 +1167,7 @@ export abstract class TuiBase extends Container implements TUI {
 	renderNow(force = false): void {
 		if (force) this.resetRenderState();
 		this.contentChanged = true;
+		this.dirtyComponents.clear();
 		this.renderRequested = false;
 		this.cancelRenderTimer();
 		this.lastRenderAt = performance.now();
@@ -1156,6 +1181,18 @@ export abstract class TuiBase extends Container implements TUI {
 			return;
 		}
 		this.contentChanged = true;
+		this.dirtyComponents.clear();
+		this.requestViewRender();
+	}
+
+	/**
+	 * Request a frame that re-renders only `component` (and its ancestor `Container`s), reusing
+	 * cached output for sibling subtrees when the active renderer supports it.
+	 */
+	requestComponentRender(component: Component): void {
+		if (!this.contentChanged) {
+			this.dirtyComponents.add(component);
+		}
 		this.requestViewRender();
 	}
 
@@ -1168,6 +1205,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	private requestImmediateRender(): void {
 		this.contentChanged = true;
+		this.dirtyComponents.clear();
 		this.cancelRenderTimer();
 		this.renderRequested = true;
 		if (this.immediateRenderScheduled) return;
