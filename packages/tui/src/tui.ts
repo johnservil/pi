@@ -370,7 +370,21 @@ export interface ChildLines {
 	readonly width: number;
 	readonly children: readonly Component[];
 	readonly parts: readonly (readonly string[])[];
+	readonly offsets: readonly number[];
 	readonly lines: string[];
+}
+
+export interface TargetedRenderScope {
+	readonly leaves: ReadonlySet<Component>;
+	readonly ancestors: ReadonlySet<Component>;
+	readonly all: ReadonlySet<Component>;
+}
+
+let activeTargetedRender: TargetedRenderScope | undefined;
+
+/** Bind the active targeted-render scope during a single `renderLayoutFrame()` pass. */
+export function setActiveTargetedRender(scope: TargetedRenderScope | undefined): void {
+	activeTargetedRender = scope;
 }
 
 function sameLines(a: readonly string[], b: readonly string[]): boolean {
@@ -388,28 +402,62 @@ function sameLines(a: readonly string[], b: readonly string[]): boolean {
  * Returns `previous` unchanged when the children and their lines are unchanged. Unchanged subtrees
  * then keep array identity, so every ancestor container skips its copy too. Without this, each
  * frame of a long fullscreen transcript copied every rendered line once per nesting level.
+ * When `dirtyChildren` is provided (from a targeted `requestComponentRender()` pass on a strict
+ * ancestor container), only children present in `dirtyChildren` are re-rendered and untouched
+ * children reuse `previous.parts[i]` with zero `.render(width)` calls.
  * Callers must treat the returned lines as read-only, like any component's cached render output.
  */
 export function renderChildLines(
 	children: readonly Component[],
 	width: number,
 	previous: ChildLines | undefined,
+	dirtyChildren?: ReadonlySet<Component>,
 ): ChildLines {
+	const canReusePrevious =
+		previous !== undefined &&
+		previous.width === width &&
+		previous.children.length === children.length &&
+		children.every((child, index) => child === previous.children[index]);
+
+	if (dirtyChildren && canReusePrevious) {
+		const parts = previous.parts.slice();
+		let firstChanged = -1;
+		for (let i = 0; i < children.length; i++) {
+			const child = children[i]!;
+			if (!dirtyChildren.has(child)) continue;
+			const nextPart = child.render(width);
+			if (!sameLines(nextPart, previous.parts[i]!)) {
+				parts[i] = nextPart;
+				if (firstChanged === -1) firstChanged = i;
+			}
+		}
+		if (firstChanged === -1) {
+			return previous;
+		}
+		const prefixEnd = previous.offsets[firstChanged]!;
+		const lines = previous.lines.slice(0, prefixEnd);
+		const offsets = previous.offsets.slice(0, firstChanged);
+		for (let i = firstChanged; i < parts.length; i++) {
+			offsets.push(lines.length);
+			for (const line of parts[i]!) lines.push(line);
+		}
+		return { width, children: previous.children, parts, offsets, lines };
+	}
+
 	const parts = children.map((child) => child.render(width));
 	if (
-		previous?.width === width &&
-		previous.children.length === children.length &&
-		children.every(
-			(child, index) => child === previous.children[index] && sameLines(parts[index]!, previous.parts[index]!),
-		)
+		canReusePrevious &&
+		children.every((_child, index) => sameLines(parts[index]!, previous.parts[index]!))
 	) {
 		return previous;
 	}
 	const lines: string[] = [];
+	const offsets: number[] = [];
 	for (const part of parts) {
+		offsets.push(lines.length);
 		for (const line of part) lines.push(line);
 	}
-	return { width, children: [...children], parts, lines };
+	return { width, children: [...children], parts, offsets, lines };
 }
 
 /** Dispatch a mouse event to the child of a vertical child layout that covers its row. */
@@ -467,6 +515,7 @@ export class Container implements Component {
 	}
 
 	invalidate(): void {
+		this.childLines = undefined;
 		for (const child of this.children) {
 			child.invalidate?.();
 		}
@@ -484,7 +533,10 @@ export class Container implements Component {
 	}
 
 	render(width: number): readonly string[] {
-		this.childLines = renderChildLines(this.children, width, this.childLines);
+		const scope = activeTargetedRender;
+		const dirtyChildren =
+			scope && scope.ancestors.has(this) && !scope.leaves.has(this) ? scope.all : undefined;
+		this.childLines = renderChildLines(this.children, width, this.childLines, dirtyChildren);
 		return this.childLines.lines;
 	}
 }

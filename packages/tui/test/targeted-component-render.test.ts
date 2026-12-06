@@ -240,4 +240,64 @@ describe("TuiAltScreen requestComponentRender", () => {
 			tui.stop();
 		}
 	});
+
+	it("skips untouched historical children inside chatContainer when updating a streaming Container child", async () => {
+		const terminal = new RecordingTerminal();
+		const tui = new TuiAltScreen(terminal, false);
+
+		const chat = new Container();
+		const history: CountingLine[] = [];
+		for (let i = 0; i < 100; i++) {
+			const msg = new CountingLine(`history message ${i}`);
+			history.push(msg);
+			chat.addChild(msg);
+		}
+
+		// Active streaming message is itself a Container with an inner child (like AssistantMessageComponent).
+		const streamingBody = new CountingLine("partial reply");
+		const streamingMsg = new Container();
+		streamingMsg.addChild(streamingBody);
+		chat.addChild(streamingMsg);
+
+		const doc = new Container();
+		const header = new CountingLine("header");
+		doc.addChild(header);
+		doc.addChild(chat);
+		const scroll = new ScrollView(doc, { follow: "end", primary: true });
+
+		const footerLine = new CountingLine("12:00");
+		const footerContainer = new Container();
+		footerContainer.addChild(footerLine);
+
+		const root = new VStack([
+			{ component: scroll, basis: 0, grow: 1, minSize: 1 },
+			{ component: footerContainer, basis: "auto", minSize: 1 },
+		]);
+
+		tui.setLayoutRoot(root);
+		tui.start();
+		tui.renderNow();
+
+		assert.equal(header.renderCalls, 1);
+		assert.equal(footerLine.renderCalls, 1);
+		assert.equal(streamingBody.renderCalls, 1);
+		for (const h of history) assert.equal(h.renderCalls, 1);
+
+		// Stream 5 token updates to streamingMsg via requestComponentRender(streamingMsg).
+		for (let k = 1; k <= 5; k++) {
+			streamingBody.text = `partial reply token ${k}`;
+			tui.requestComponentRender(streamingMsg);
+			await flushRender(20);
+		}
+
+		assert.equal(header.renderCalls, 1, "document header must stay cached");
+		assert.equal(footerLine.renderCalls, 1, "footer must stay cached");
+		for (let i = 0; i < history.length; i++) {
+			assert.equal(history[i]!.renderCalls, 1, `historical message ${i} must not re-render during streaming`);
+		}
+		assert.equal(streamingBody.renderCalls, 6, "streaming leaf Container must re-render its own child each update");
+		assert.equal(tui.getScreenLines().some((l) => l.includes("partial reply token 5")), true);
+
+		tui.stop();
+	});
 });

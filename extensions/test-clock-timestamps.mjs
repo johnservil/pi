@@ -72,6 +72,7 @@ function harness({ hasGetThinkingExpanded = true, initialThinkingExpanded = true
     ui.getThinkingExpanded = () => thinkingExpanded;
   }
 
+  let sessionId = "sess-1";
   const ctx = {
     mode: "tui",
     ui,
@@ -83,7 +84,7 @@ function harness({ hasGetThinkingExpanded = true, initialThinkingExpanded = true
       return { tokens: 250_000, contextWindow: model.contextWindow, percent: 25.0 };
     },
     sessionManager: {
-      getSessionId: () => "sess-1",
+      getSessionId: () => sessionId,
       getLeafId: () => leafId,
       getEntryCount: () => entries.length,
       getEntries() {
@@ -114,6 +115,11 @@ function harness({ hasGetThinkingExpanded = true, initialThinkingExpanded = true
     setToolsExpanded: (v) => (toolsExpanded = v),
     appendEntry: (e, nextLeaf) => {
       entries = [...entries, e];
+      leafId = nextLeaf;
+    },
+    replaceSession: (nextId, nextEntries, nextLeaf) => {
+      sessionId = nextId;
+      entries = nextEntries;
       leafId = nextLeaf;
     },
     setModel: (m) => (model = m),
@@ -252,6 +258,38 @@ function harness({ hasGetThinkingExpanded = true, initialThinkingExpanded = true
     assert.equal(renderCache.has(footerContainer), false, "footerContainer must be evicted");
   } finally {
     h2.dispose();
+  }
+}
+
+// Test 4: incremental cost summing (never re-scans old entries on append; resets on session switch)
+{
+  const h = harness();
+  try {
+    let oldEntryReads = 0;
+    const trackedOld = {
+      get type() {
+        oldEntryReads++;
+        return "usage";
+      },
+      usage: { cost: { total: 1.0 } },
+    };
+    h.replaceSession("sess-inc", [trackedOld], "l0");
+    assert.match(h.footer.render(140)[0], /\$1\.000/);
+    assert.equal(oldEntryReads, 1, "initial scan reads entry 0 once");
+
+    // Append 5 new entries: old entry 0 must NOT be re-read on any append.
+    for (let i = 1; i <= 5; i++) {
+      h.appendEntry({ type: "usage", usage: { cost: { total: 0.25 } } }, `l${i}`);
+      const row = h.footer.render(140)[0];
+      assert.match(row, new RegExp(`\\$${(1 + 0.25 * i).toFixed(3)}`));
+    }
+    assert.equal(oldEntryReads, 1, "appends must scan only newly appended entries");
+
+    // Switching to a new session resets total cost cleanly.
+    h.replaceSession("sess-new", [{ type: "usage", usage: { cost: { total: 0.5 } } }], "n0");
+    assert.match(h.footer.render(140)[0], /\$0\.500/);
+  } finally {
+    h.dispose();
   }
 }
 

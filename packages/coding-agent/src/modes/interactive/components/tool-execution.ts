@@ -213,13 +213,21 @@ export class ToolExecutionComponent extends Container {
 		return this.toolDefinition?.renderShell ?? "default";
 	}
 
+	private requestSelfRender(): void {
+		if (this.ui.requestComponentRender) {
+			this.ui.requestComponentRender(this);
+		} else {
+			this.ui.requestRender();
+		}
+	}
+
 	private getRenderContext(lastComponent: Component | undefined): ToolRenderContext {
 		return {
 			args: this.args,
 			toolCallId: this.toolCallId,
 			invalidate: () => {
 				this.invalidate();
-				this.ui.requestRender();
+				this.requestSelfRender();
 			},
 			lastComponent,
 			state: this.rendererState,
@@ -273,7 +281,7 @@ export class ToolExecutionComponent extends Container {
 		this.args = args;
 		this.argsPending = true;
 		this.markDisplayDirty();
-		this.ui.requestRender();
+		this.requestSelfRender();
 	}
 
 	markExecutionStarted(): void {
@@ -282,14 +290,14 @@ export class ToolExecutionComponent extends Container {
 		// Run updateDisplay() immediately so bash/shell call renderers start their live elapsed timer
 		// when execution begins rather than waiting until the first render call.
 		this.updateDisplay();
-		this.ui.requestRender();
+		this.requestSelfRender();
 	}
 
 	setArgsComplete(): void {
 		this.argsComplete = true;
 		this.markDisplayDirty();
 		this.updateDisplay();
-		this.ui.requestRender();
+		this.requestSelfRender();
 	}
 
 	updateResult(
@@ -554,7 +562,7 @@ export class ToolExecutionComponent extends Container {
 					if (source.mimeType !== "image/png") {
 						ensurePngTranscoder(() => {
 							this.invalidate();
-							this.ui.requestRender();
+							this.requestSelfRender();
 						});
 					}
 					this.imageComponents.push(imageComponent);

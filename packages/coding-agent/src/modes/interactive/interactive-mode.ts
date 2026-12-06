@@ -3622,7 +3622,9 @@ export class InteractiveMode {
 			await this.init();
 		}
 
-		this.footer.invalidate();
+		if (event.type !== "message_update" && event.type !== "tool_execution_update") {
+			this.footer.invalidate();
+		}
 		this.programStatus.handleEvent(event);
 
 		switch (event.type) {
@@ -3740,6 +3742,8 @@ export class InteractiveMode {
 					this.streamingMessage = event.message;
 					this.streamingComponent.updateContent(this.streamingMessage, true);
 
+					let addedTool = false;
+					const updatedTools: ToolExecutionComponent[] = [];
 					for (const content of this.streamingMessage.content) {
 						if (content.type === "toolCall") {
 							if (!this.pendingTools.has(content.id)) {
@@ -3759,15 +3763,24 @@ export class InteractiveMode {
 								component.setExpanded(this.toolOutputExpanded);
 								this.chatContainer.addChild(component);
 								this.pendingTools.set(content.id, component);
+								addedTool = true;
 							} else {
 								const component = this.pendingTools.get(content.id);
 								if (component) {
 									component.updateArgs(content.arguments);
+									updatedTools.push(component);
 								}
 							}
 						}
 					}
-					this.ui.requestRender();
+					if (!addedTool && this.ui.requestComponentRender) {
+						this.ui.requestComponentRender(this.streamingComponent);
+						for (const tool of updatedTools) {
+							this.ui.requestComponentRender(tool);
+						}
+					} else {
+						this.ui.requestRender();
+					}
 				}
 				break;
 
@@ -3848,7 +3861,11 @@ export class InteractiveMode {
 				const component = this.pendingTools.get(event.toolCallId);
 				if (component) {
 					component.updateResult({ ...event.partialResult, isError: false }, true);
-					this.ui.requestRender();
+					if (this.ui.requestComponentRender) {
+						this.ui.requestComponentRender(component);
+					} else {
+						this.ui.requestRender();
+					}
 				}
 				break;
 			}

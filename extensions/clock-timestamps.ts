@@ -1,4 +1,4 @@
-// Version: 2026-12-06.1
+// Version: 2026-12-06.2
 // Single-row status bar with live minute clock (replacing token/cache clutter)
 // and per-event timestamps for Pi's TUI.
 //
@@ -151,13 +151,16 @@ export default function (pi: ExtensionAPI) {
     ctx.ui.setFooter((tui, theme, footerData) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
 
-      // Cache session stats so scrolling and the 1-second clock tick never
-      // re-walk the session or rebuild session projection on every frame.
+      // Cache session stats so scrolling, streaming, and clock ticks never
+      // re-walk the entire session history on every new entry.
       let cachedSessionId: string | undefined;
       let cachedLeaf: string | null | undefined;
       let cachedEntryCount = -1;
       let cachedModelKey: string | undefined;
       let cachedCost = 0;
+      let cachedScannedCount = 0;
+      let cachedFirstScannedEntry: unknown;
+      let cachedLastScannedEntry: unknown;
       let cachedUsage: ContextUsage | undefined;
 
       // Fallback thinking-visibility tracker for stock Pi builds lacking `ctx.ui.getThinkingExpanded()`.
@@ -228,6 +231,28 @@ export default function (pi: ExtensionAPI) {
         requestFooterRender();
       });
 
+      function entryCost(entry: unknown): number {
+        const e = entry as {
+          type: string;
+          usage?: { cost?: { total?: number } };
+          message?: { role?: string; usage?: { cost?: { total?: number } } };
+        };
+        if (e.type === "usage") {
+          return e.usage?.cost?.total ?? 0;
+        }
+        if (e.type === "message" && e.message?.role === "assistant") {
+          const msg = e.message as AssistantMessage;
+          return msg.usage?.cost?.total ?? 0;
+        }
+        if (e.type === "message" && e.message?.role === "toolResult" && e.message.usage) {
+          return e.message.usage.cost?.total ?? 0;
+        }
+        if ((e.type === "branch_summary" || e.type === "compaction") && e.usage) {
+          return e.usage.cost?.total ?? 0;
+        }
+        return 0;
+      }
+
       function getSessionSnapshot(): { cost: number; usage: ContextUsage | undefined } {
         const sm = ctx.sessionManager as typeof ctx.sessionManager & {
           getSessionId?: () => string;
@@ -248,25 +273,22 @@ export default function (pi: ExtensionAPI) {
         }
 
         if (sessionId !== cachedSessionId || leaf !== cachedLeaf || entryCount !== cachedEntryCount) {
-          let total = 0;
-          for (const entry of sm.getEntries()) {
-            const e = entry as {
-              type: string;
-              usage?: { cost?: { total?: number } };
-              message?: { role?: string; usage?: { cost?: { total?: number } } };
-            };
-            if (e.type === "usage") {
-              total += e.usage?.cost?.total ?? 0;
-            } else if (e.type === "message" && e.message?.role === "assistant") {
-              const msg = e.message as AssistantMessage;
-              total += msg.usage?.cost?.total ?? 0;
-            } else if (e.type === "message" && e.message?.role === "toolResult" && e.message.usage) {
-              total += e.message.usage.cost?.total ?? 0;
-            } else if ((e.type === "branch_summary" || e.type === "compaction") && e.usage) {
-              total += e.usage.cost?.total ?? 0;
-            }
+          const entries = sm.getEntries();
+          const canResume =
+            sessionId === cachedSessionId &&
+            cachedScannedCount > 0 &&
+            entries.length >= cachedScannedCount &&
+            entries[0] === cachedFirstScannedEntry &&
+            entries[cachedScannedCount - 1] === cachedLastScannedEntry;
+          let total = canResume ? cachedCost : 0;
+          const start = canResume ? cachedScannedCount : 0;
+          for (let i = start; i < entries.length; i++) {
+            total += entryCost(entries[i]);
           }
           cachedCost = total;
+          cachedScannedCount = entries.length;
+          cachedFirstScannedEntry = entries.length > 0 ? entries[0] : undefined;
+          cachedLastScannedEntry = entries.length > 0 ? entries[entries.length - 1] : undefined;
         }
 
         cachedUsage = ctx.getContextUsage();

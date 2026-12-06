@@ -41,6 +41,8 @@ import {
 	getParentContainer,
 	type OverlayHandle,
 	retargetMouseEvent,
+	setActiveTargetedRender,
+	type TargetedRenderScope,
 	TuiBase,
 	type TuiMouseButton,
 	type TuiMouseDispatchResult,
@@ -1702,35 +1704,53 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const root = this.layoutRoot ?? this.implicitScrollView;
 		const requestViewRender = () => this.requestViewRender();
 		let reusableOutput: LayoutRenderCache | undefined;
+		let targetedScope: TargetedRenderScope | undefined;
 		if (this.contentChanged) {
 			reusableOutput = undefined;
 		} else if (this.dirtyComponents.size > 0 && this.currentLayout?.renderCache) {
-			const evict = new Set<Component>();
+			const leaves = new Set<Component>(this.dirtyComponents);
+			const ancestors = new Set<Component>();
+			const evict = new Set<Component>(this.dirtyComponents);
+			let allMatched = true;
 			for (const dirty of this.dirtyComponents) {
 				let cursor: Component | undefined = dirty;
+				let dirtyMatched = false;
 				while (cursor) {
+					if (cursor !== dirty) ancestors.add(cursor);
 					evict.add(cursor);
+					if (this.currentLayout.renderCache.has(cursor)) {
+						dirtyMatched = true;
+					}
 					cursor = getParentContainer(cursor);
 				}
+				if (!dirtyMatched) allMatched = false;
 			}
-			const filtered: LayoutRenderCache = new Map();
-			let matched = false;
-			for (const [comp, widths] of this.currentLayout.renderCache) {
-				if (evict.has(comp)) {
-					matched = true;
-				} else {
-					filtered.set(comp, widths);
+			if (allMatched) {
+				const filtered: LayoutRenderCache = new Map();
+				for (const [comp, widths] of this.currentLayout.renderCache) {
+					if (!evict.has(comp)) {
+						filtered.set(comp, widths);
+					}
 				}
+				reusableOutput = filtered;
+				targetedScope = { leaves, ancestors, all: evict };
+			} else {
+				// Fall back to a full render if any dirty component is inside a custom
+				// non-Container wrapper absent from renderCache.
+				reusableOutput = undefined;
 			}
-			// Only reuse the cache when at least one evicted entry matched renderCache;
-			// otherwise fall back to a full render so custom wrappers never miss updates.
-			reusableOutput = matched ? filtered : undefined;
 		} else {
 			reusableOutput = this.currentLayout?.renderCache;
 		}
 		this.contentChanged = false;
 		this.dirtyComponents.clear();
-		let nextLayout = renderLayoutFrame(root, width, height, requestViewRender, reusableOutput);
+		let nextLayout: LayoutFrame;
+		setActiveTargetedRender(targetedScope);
+		try {
+			nextLayout = renderLayoutFrame(root, width, height, requestViewRender, reusableOutput);
+		} finally {
+			setActiveTargetedRender(undefined);
+		}
 		if (this.refreshSearch(nextLayout)) {
 			nextLayout = renderLayoutFrame(root, width, height, requestViewRender, nextLayout.renderCache);
 		}
