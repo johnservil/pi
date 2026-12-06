@@ -1206,6 +1206,17 @@ export abstract class TuiBase extends Container implements TUI {
 	private requestImmediateRender(): void {
 		this.contentChanged = true;
 		this.dirtyComponents.clear();
+		this.scheduleImmediateRender();
+	}
+
+	private requestImmediateComponentRender(component: Component): void {
+		if (!this.contentChanged) {
+			this.dirtyComponents.add(component);
+		}
+		this.scheduleImmediateRender();
+	}
+
+	private scheduleImmediateRender(): void {
 		this.cancelRenderTimer();
 		this.renderRequested = true;
 		if (this.immediateRenderScheduled) return;
@@ -1319,10 +1330,13 @@ export abstract class TuiBase extends Container implements TUI {
 			if (isKeyRelease(data) && !this.focusedComponent.wantsKeyRelease) {
 				return;
 			}
-			this.focusedComponent.handleInput(data);
+			const target = this.focusedComponent;
+			target.handleInput?.(data);
 			// Keyboard input is latency-sensitive. Avoid the throttled timer path,
 			// where even setTimeout(0) can take a full 16 ms tick on Windows.
-			this.requestImmediateRender();
+			// Scope the redraw to the focused component alone unless handleInput()
+			// already requested a full content render via requestRender().
+			this.requestImmediateComponentRender(target);
 		}
 	}
 

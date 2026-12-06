@@ -404,6 +404,14 @@ export class Editor implements Component, Focusable {
 		const newPadding = Number.isFinite(padding) ? Math.max(0, Math.floor(padding)) : 0;
 		if (this.paddingX !== newPadding) {
 			this.paddingX = newPadding;
+			this.requestSelfRender();
+		}
+	}
+
+	private requestSelfRender(): void {
+		if (this.tui.requestComponentRender) {
+			this.tui.requestComponentRender(this);
+		} else {
 			this.tui.requestRender();
 		}
 	}
@@ -416,7 +424,7 @@ export class Editor implements Component, Focusable {
 		const newMaxVisible = Number.isFinite(maxVisible) ? Math.max(3, Math.min(20, Math.floor(maxVisible))) : 5;
 		if (this.autocompleteMaxVisible !== newMaxVisible) {
 			this.autocompleteMaxVisible = newMaxVisible;
-			this.tui.requestRender();
+			this.requestSelfRender();
 		}
 	}
 
@@ -2408,7 +2416,7 @@ export class Editor implements Component, Focusable {
 
 		if (!suggestions || !Array.isArray(suggestions.items) || suggestions.items.length === 0) {
 			this.cancelAutocomplete();
-			this.tui.requestRender();
+			this.requestSelfRender();
 			return;
 		}
 
@@ -2427,12 +2435,12 @@ export class Editor implements Component, Focusable {
 			this.state.cursorLine = result.cursorLine;
 			this.setCursorCol(result.cursorCol);
 			if (this.onChange) this.onChange(this.getText());
-			this.tui.requestRender();
+			this.requestSelfRender();
 			return;
 		}
 
 		this.applyAutocompleteSuggestions(suggestions, options.force ? "force" : "regular");
-		this.tui.requestRender();
+		this.requestSelfRender();
 	}
 
 	private isAutocompleteRequestCurrent(

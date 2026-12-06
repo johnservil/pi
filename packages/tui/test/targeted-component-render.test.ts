@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { Loader } from "../src/components/loader.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
 import { VStack } from "../src/components/v-stack.ts";
 import type { Terminal } from "../src/terminal.ts";
@@ -161,6 +162,68 @@ describe("TuiAltScreen requestComponentRender", () => {
 		assert.equal(innerFooter.renderCalls, 2, "custom wrapper must not drop updates");
 		assert.equal(tui.getScreenLines()[terminal.rows - 1]?.includes("12:01"), true);
 
+		tui.stop();
+	});
+
+	it("scopes focused component keyboard input and Loader ticks to their own subtrees", async () => {
+		let onInputCb: ((data: string) => void) | undefined;
+		class InputRecordingTerminal extends RecordingTerminal {
+			override start(onInput: (data: string) => void, _onResize: () => void): void {
+				onInputCb = onInput;
+			}
+		}
+		const terminal = new InputRecordingTerminal();
+		const tui = new TuiAltScreen(terminal, false);
+
+		const chatLine = new CountingLine("transcript line 1");
+		const chat = new Container();
+		chat.addChild(chatLine);
+		const scroll = new ScrollView(chat, { follow: "end", primary: true });
+
+		const loader = new Loader(tui, (s) => s, (s) => s, "Working...");
+		const statusContainer = new Container();
+		statusContainer.addChild(loader);
+
+		class TypingBox extends CountingLine {
+			handleInput(data: string): void {
+				this.text += data;
+			}
+		}
+		const editor = new TypingBox("> ");
+		const editorContainer = new Container();
+		editorContainer.addChild(editor);
+
+		const root = new VStack([
+			{ component: scroll, basis: 0, grow: 1, minSize: 1 },
+			{ component: statusContainer, basis: "auto", minSize: 1 },
+			{ component: editorContainer, basis: "auto", minSize: 1 },
+		]);
+
+		tui.setLayoutRoot(root);
+		tui.setFocus(editor);
+		tui.start();
+		tui.renderNow();
+
+		assert.equal(chatLine.renderCalls, 1);
+		assert.equal(editor.renderCalls, 1);
+
+		// Simulate typing 3 characters: transcript must stay cached (renderCalls === 1).
+		onInputCb?.("a");
+		await flushRender(5);
+		onInputCb?.("b");
+		await flushRender(5);
+		onInputCb?.("c");
+		await flushRender(5);
+
+		assert.equal(chatLine.renderCalls, 1, "typing must not re-render unchanged transcript");
+		assert.equal(editor.renderCalls, 4, "focused editor must re-render on each keystroke");
+		assert.equal(tui.getScreenLines()[terminal.rows - 1]?.includes("> abc"), true);
+
+		// Wait for at least one Loader spinner tick: transcript must still stay cached.
+		await flushRender(110);
+		assert.equal(chatLine.renderCalls, 1, "Loader spinner ticks must not re-render unchanged transcript");
+
+		loader.stop();
 		tui.stop();
 	});
 });
