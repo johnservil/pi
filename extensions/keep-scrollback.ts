@@ -21,7 +21,7 @@
 //      `rebuildChatFromMessages`), instead of only `buildContextEntries()`
 //      (post-latest-compaction), it renders the last `MAX_COMPACTIONS`
 //      compactions' worth of branch entries in chronological order (with every
-//      compaction summary visible in place). Default: 10 compactions (~5,000
+//      compaction summary visible in place). Default: 5 compactions (~2,500
 //      entries, several days of work), configurable via
 //      `PI_KEEP_SCROLLBACK_COMPACTIONS` (0 = entire branch).
 //   3. Adds `/scrollback [N|all]` so the user can change the depth on the fly
@@ -37,7 +37,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 
-const DEFAULT_COMPACTIONS = Number(process.env.PI_KEEP_SCROLLBACK_COMPACTIONS ?? 10);
+const DEFAULT_COMPACTIONS = Number(process.env.PI_KEEP_SCROLLBACK_COMPACTIONS ?? 5);
 
 type SessionEntry = {
   type: string;
@@ -110,7 +110,7 @@ export default function (pi: ExtensionAPI) {
   const proto = InteractiveMode.prototype as unknown as InteractiveModeInternals;
   let installed = false;
   let ui: ExtensionContext["ui"] | undefined;
-  let maxCompactions = Number.isFinite(DEFAULT_COMPACTIONS) ? DEFAULT_COMPACTIONS : 10;
+  let maxCompactions = Number.isFinite(DEFAULT_COMPACTIONS) ? DEFAULT_COMPACTIONS : 5;
   let activeMode: InteractiveModeInternals | undefined;
   let needsInitialBackfill = false;
 

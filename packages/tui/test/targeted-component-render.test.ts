@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { ScrollView } from "../src/components/scroll-view.ts";
+import { VStack } from "../src/components/v-stack.ts";
+import type { Terminal } from "../src/terminal.ts";
+import { type Component, Container } from "../src/tui.ts";
+import { TuiAltScreen } from "../src/tui-alt-screen.ts";
+
+class RecordingTerminal implements Terminal {
+	columns = 80;
+	rows = 10;
+	writes: string[] = [];
+
+	start(_onInput: (data: string) => void, _onResize: () => void): void {}
+	stop(): void {}
+	async drainInput(): Promise<void> {}
+	write(data: string): void {
+		this.writes.push(data);
+	}
+	get kittyProtocolActive(): boolean {
+		return false;
+	}
+	moveBy(_lines: number): void {}
+	hideCursor(): void {}
+	showCursor(): void {}
+	clearLine(): void {}
+	clearFromCursor(): void {}
+	clearScreen(): void {}
+	setTitle(_title: string): void {}
+	setProgress(_active: boolean): void {}
+	setProgramStatus(): void {}
+}
+
+class CountingLine implements Component {
+	renderCalls = 0;
+	text: string;
+
+	constructor(text: string) {
+		this.text = text;
+	}
+
+	invalidate(): void {}
+
+	render(_width: number): string[] {
+		this.renderCalls++;
+		return [this.text];
+	}
+}
+
+function flushRender(ms = 25): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+describe("TuiAltScreen requestComponentRender", () => {
+	it("re-renders only the targeted footer subtree and skips sibling transcript containers", async () => {
+		const terminal = new RecordingTerminal();
+		const tui = new TuiAltScreen(terminal, false);
+
+		const chatLine = new CountingLine("transcript line 1");
+		const chat = new Container();
+		chat.addChild(chatLine);
+		const doc = new Container();
+		doc.addChild(chat);
+		const scroll = new ScrollView(doc, { follow: "end", primary: true });
+
+		const footerLine = new CountingLine("12:00");
+		const footerContainer = new Container();
+		footerContainer.addChild(footerLine);
+
+		const root = new VStack([
+			{ component: scroll, basis: 0, grow: 1, minSize: 1 },
+			{ component: footerContainer, basis: "auto", minSize: 1 },
+		]);
+
+		tui.setLayoutRoot(root);
+		tui.start();
+		tui.renderNow();
+
+		assert.equal(chatLine.renderCalls, 1);
+		assert.equal(footerLine.renderCalls, 1);
+		assert.equal(tui.getScreenLines()[terminal.rows - 1]?.includes("12:00"), true);
+
+		// Mutate only the footer and request a targeted render.
+		terminal.writes = [];
+		footerLine.text = "12:01";
+		tui.requestComponentRender(footerLine);
+		await flushRender();
+
+		assert.equal(chatLine.renderCalls, 1, "unchanged transcript must not re-render");
+		assert.equal(footerLine.renderCalls, 2, "targeted footer must re-render once");
+		assert.equal(tui.getScreenLines()[terminal.rows - 1]?.includes("12:01"), true);
+		assert.equal(terminal.writes.length > 0, true, "updated footer line must flush to terminal");
+
+		tui.stop();
+	});
+
+	it("still performs a full content render when requestRender() is also called before the frame", async () => {
+		const terminal = new RecordingTerminal();
+		const tui = new TuiAltScreen(terminal, false);
+
+		const chatLine = new CountingLine("msg 1");
+		const chat = new Container();
+		chat.addChild(chatLine);
+		const scroll = new ScrollView(chat, { follow: "end", primary: true });
+
+		const footerLine = new CountingLine("12:00");
+		const footerContainer = new Container();
+		footerContainer.addChild(footerLine);
+
+		const root = new VStack([
+			{ component: scroll, basis: 0, grow: 1, minSize: 1 },
+			{ component: footerContainer, basis: "auto", minSize: 1 },
+		]);
+
+		tui.setLayoutRoot(root);
+		tui.start();
+		tui.renderNow();
+
+		chatLine.text = "msg 2";
+		footerLine.text = "12:01";
+		tui.requestComponentRender(footerLine);
+		tui.requestRender();
+		await flushRender();
+
+		assert.equal(chatLine.renderCalls, 2, "full requestRender() must supersede targeted render");
+		assert.equal(footerLine.renderCalls, 2);
+		assert.equal(tui.getScreenLines().some((l) => l.includes("msg 2")), true);
+		assert.equal(tui.getScreenLines()[terminal.rows - 1]?.includes("12:01"), true);
+
+		tui.stop();
+	});
+
+	it("falls back safely to full render when a targeted component is inside a custom non-Container wrapper", async () => {
+		const terminal = new RecordingTerminal();
+		const tui = new TuiAltScreen(terminal, false);
+
+		const chatLine = new CountingLine("chat");
+		const scroll = new ScrollView(chatLine, { follow: "end", primary: true });
+
+		const innerFooter = new CountingLine("12:00");
+		const customWrapper: Component = {
+			invalidate() {},
+			render(width) {
+				return innerFooter.render(width);
+			},
+		};
+
+		const root = new VStack([
+			{ component: scroll, basis: 0, grow: 1, minSize: 1 },
+			{ component: customWrapper, basis: "auto", minSize: 1 },
+		]);
+
+		tui.setLayoutRoot(root);
+		tui.start();
+		tui.renderNow();
+
+		innerFooter.text = "12:01";
+		tui.requestComponentRender(innerFooter);
+		await flushRender();
+
+		assert.equal(innerFooter.renderCalls, 2, "custom wrapper must not drop updates");
+		assert.equal(tui.getScreenLines()[terminal.rows - 1]?.includes("12:01"), true);
+
+		tui.stop();
+	});
+});
