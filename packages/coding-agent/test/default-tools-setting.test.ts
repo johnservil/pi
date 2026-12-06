@@ -453,6 +453,43 @@ describe("defaultTools setting", () => {
 			expect(session.getActiveToolNames().sort()).toEqual(["active_tool", "bash", "edit", "read", "write"]);
 			session.dispose();
 		});
+
+		it("restores tools from compaction.systemMessage when earlier system messages were trimmed", async () => {
+			// Reproduces resuming a trimmed/archived branch that starts at a compaction snapshot
+			// carrying the full tool loadout, followed by a post-compaction single-tool delta
+			// (such as a tool description refresh across an upgrade) or prompt-only update.
+			const sessionManager = SessionManager.inMemory(tempDir);
+			const u1 = sessionManager.appendMessage({ role: "user", content: "before", timestamp: Date.now() });
+			const compId = sessionManager.appendCompaction("summary", u1, 1000);
+			// Populate compaction.systemMessage directly as recorded on disk before trimming.
+			const comp = sessionManager.getEntry(compId);
+			if (!comp || comp.type !== "compaction") throw new Error("expected compaction entry");
+			comp.systemMessage = {
+				role: "system",
+				content: "base prompt",
+				toolsAdded: toolReferences(["read", "bash", "edit", "write", "active_tool"]),
+				timestamp: Date.now(),
+			};
+			// Post-compaction delta touching only active_tool must not drop read/bash/edit/write.
+			recordLoadoutChange(sessionManager, ["active_tool"], ["active_tool"]);
+
+			const session = await resume(sessionManager);
+			expect(session.getActiveToolNames().sort()).toEqual(["active_tool", "bash", "edit", "read", "write"]);
+			session.dispose();
+		});
+
+		it("keeps default tools when a branch has only prompt-section system deltas and no tool declarations", async () => {
+			const sessionManager = SessionManager.inMemory(tempDir);
+			sessionManager.appendMessage({
+				role: "system",
+				content: "",
+				sections: { project_context: "updated context" },
+				timestamp: Date.now(),
+			});
+			const session = await resume(sessionManager);
+			expect(session.getActiveToolNames().sort()).toEqual(["active_tool", "bash", "edit", "read", "write"]);
+			session.dispose();
+		});
 	});
 
 	it("applies through service-based session creation", async () => {

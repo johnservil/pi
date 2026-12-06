@@ -17,12 +17,15 @@ import {
 	closeSync,
 	createReadStream,
 	existsSync,
+	fsyncSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	readSync,
+	renameSync,
 	type Stats,
 	statSync,
+	unlinkSync,
 	writeFileSync,
 } from "fs";
 import { readdir, stat } from "fs/promises";
@@ -242,6 +245,45 @@ export interface SessionInfo {
 	allMessagesText: string;
 }
 
+export interface SessionArchiveResult {
+	archivedCount: number;
+	keptCount: number;
+	archiveFile: string;
+}
+
+export const ARCHIVED_SESSION_COST_USAGE_KIND = "archived_session_total";
+
+/**
+ * Parse `PI_ARCHIVE_COMPACTIONS` (or an explicit value) into the number of recent compactions
+ * to keep in the active session file. Returns `null` when archiving is disabled.
+ */
+export function parseArchiveCompactionsEnv(raw: string | undefined = process.env.PI_ARCHIVE_COMPACTIONS): number | null {
+	if (raw === undefined) return null;
+	const trimmed = raw.trim().toLowerCase();
+	if (!trimmed || trimmed === "0" || trimmed === "off" || trimmed === "false" || trimmed === "all" || trimmed === "none") {
+		return null;
+	}
+	if (!/^\d+$/.test(trimmed)) return null;
+	const value = Number.parseInt(trimmed, 10);
+	return Number.isSafeInteger(value) && value >= 1 ? value : null;
+}
+
+function sessionEntryUsageCost(entry: SessionEntry): number {
+	if (entry.type === "usage") {
+		return entry.usage?.cost?.total ?? 0;
+	}
+	if (entry.type === "message" && entry.message.role === "assistant") {
+		return entry.message.usage?.cost?.total ?? 0;
+	}
+	if (entry.type === "message" && entry.message.role === "toolResult") {
+		return (entry.message as ToolResultMessage & { usage?: Usage }).usage?.cost?.total ?? 0;
+	}
+	if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+		return entry.usage.cost?.total ?? 0;
+	}
+	return 0;
+}
+
 export type ReadonlySessionManager = Pick<
 	SessionManager,
 	| "getCwd"
@@ -251,6 +293,8 @@ export type ReadonlySessionManager = Pick<
 	| "getLeafId"
 	| "getLeafEntry"
 	| "getEntry"
+	| "getEntryCount"
+	| "getEntriesSince"
 	| "getLabel"
 	| "getBranch"
 	| "buildContextEntries"
@@ -1002,6 +1046,7 @@ export class SessionManager {
 	private persist: boolean;
 	private flushed: boolean = false;
 	private fileEntries: FileEntry[] = [];
+	private headerCount: number = 0;
 	/** The session name as of the first `count` entries of `entries`. See getSessionName(). */
 	private sessionNameSeen?: { entries: FileEntry[]; count: number; name: string | undefined };
 	private byId: Map<string, SessionEntry> = new Map();
@@ -1059,6 +1104,7 @@ export class SessionManager {
 
 			this._loadEntries(entries);
 			this.flushed = true;
+			this._maybeAutoArchive();
 		} else {
 			const explicitPath = this.sessionFile;
 			this.newSession();
@@ -1081,6 +1127,7 @@ export class SessionManager {
 			parentSession: options?.parentSession,
 		};
 		this.fileEntries = [header];
+		this.headerCount = 1;
 		this.byId.clear();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
@@ -1117,8 +1164,12 @@ export class SessionManager {
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
 		this.leafId = null;
+		this.headerCount = 0;
 		for (const entry of this.fileEntries) {
-			if (entry.type === "session") continue;
+			if (entry.type === "session") {
+				this.headerCount++;
+				continue;
+			}
 			this.byId.set(entry.id, entry);
 			this.leafId = entry.id;
 			if (entry.type === "label") {
@@ -1305,6 +1356,7 @@ export class SessionManager {
 			...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: new Date(timestamp).getTime() } } : {}),
 		};
 		this._appendEntry(entry);
+		this._maybeAutoArchive();
 		return entry.id;
 	}
 
@@ -1539,6 +1591,369 @@ export class SessionManager {
 	/** Number of session entries (excludes header), without copying them like `getEntries()`. */
 	getEntryCount(): number {
 		return this.byId.size;
+	}
+
+	/**
+	 * Return session entries from 0-based non-header index `startIndex` onward in O(tail length),
+	 * avoiding copying the full session array for incremental consumers.
+	 */
+	getEntriesSince(startIndex: number): SessionEntry[] {
+		const start = Math.max(0, Math.floor(startIndex));
+		if (this.headerCount === 1 && this.fileEntries.length > 0 && this.fileEntries[0]!.type === "session") {
+			const fileStart = start + 1;
+			if (fileStart >= this.fileEntries.length) return [];
+			const result: SessionEntry[] = [];
+			for (let i = fileStart; i < this.fileEntries.length; i++) {
+				const entry = this.fileEntries[i]!;
+				if (entry.type !== "session") result.push(entry);
+			}
+			return result;
+		}
+		const result: SessionEntry[] = [];
+		let seen = 0;
+		for (const entry of this.fileEntries) {
+			if (entry.type === "session") continue;
+			if (seen >= start) result.push(entry);
+			seen++;
+		}
+		return result;
+	}
+
+	private _maybeAutoArchive(): void {
+		const keep = parseArchiveCompactionsEnv();
+		if (keep !== null) {
+			this.archiveOldCompactions(keep);
+		}
+	}
+
+	/**
+	 * Losslessly archive entries predating the last `keepCompactions` compactions on the active
+	 * branch to `<sessionFile>.archive`, atomically rewrite the active session file, and rebuild
+	 * in-memory indexes so long sessions stay bounded on disk and in RAM.
+	 *
+	 * Preserves the exact `buildSessionProjection()` (`messages`, `thinkingLevel`, `model`),
+	 * `leafId`, `getSessionName()`, and cumulative session usage cost.
+	 */
+	archiveOldCompactions(keepCompactions: number): SessionArchiveResult | null {
+		if (!this.persist || !this.sessionFile || !this.flushed) return null;
+		const keep = Math.floor(keepCompactions);
+		if (!Number.isFinite(keep) || keep < 1) return null;
+
+		const header = this.getHeader();
+		if (!header) return null;
+
+		const branch = this.getBranch();
+		const compactions = branch.filter((e): e is CompactionEntry => e.type === "compaction");
+		if (compactions.length <= keep) return null;
+
+		const cutoff = compactions[compactions.length - keep]!;
+		const branchIdx = new Map<string, number>();
+		for (let i = 0; i < branch.length; i++) {
+			branchIdx.set(branch[i]!.id, i);
+		}
+
+		let keepStartIdx = branchIdx.get(cutoff.id);
+		if (keepStartIdx === undefined) return null;
+		for (let i = keepStartIdx; i < branch.length; i++) {
+			const entry = branch[i]!;
+			if (entry.type === "compaction") {
+				const fkIdx = branchIdx.get(entry.firstKeptEntryId);
+				if (fkIdx !== undefined && fkIdx < keepStartIdx) {
+					keepStartIdx = fkIdx;
+				}
+			}
+		}
+
+		const keepRoot = branch[keepStartIdx]!;
+		const keepIds = new Set<string>([keepRoot.id]);
+		const rejectedIds = new Set<string>();
+		for (const entry of this.fileEntries) {
+			if (entry.type === "session" || keepIds.has(entry.id) || rejectedIds.has(entry.id)) continue;
+			const chain: string[] = [];
+			const seen = new Set<string>();
+			let cursor: SessionEntry | undefined = entry;
+			let reachesKeep = false;
+			while (cursor && !seen.has(cursor.id)) {
+				if (keepIds.has(cursor.id)) {
+					reachesKeep = true;
+					break;
+				}
+				if (rejectedIds.has(cursor.id)) {
+					break;
+				}
+				seen.add(cursor.id);
+				chain.push(cursor.id);
+				cursor = cursor.parentId ? this.byId.get(cursor.parentId) : undefined;
+			}
+			const target = reachesKeep ? keepIds : rejectedIds;
+			for (const id of chain) target.add(id);
+		}
+
+		const keptRaw: SessionEntry[] = [];
+		const archivedRaw: SessionEntry[] = [];
+		for (const entry of this.fileEntries) {
+			if (entry.type === "session") continue;
+			if (keepIds.has(entry.id)) keptRaw.push(entry);
+			else archivedRaw.push(entry);
+		}
+
+		const archivedToPersist = archivedRaw.filter(
+			(e) => !(e.type === "usage" && e.kind === ARCHIVED_SESSION_COST_USAGE_KIND),
+		);
+		if (archivedToPersist.length === 0) return null;
+
+		// Preserve cumulative usage cost across all archived entries (including prior rollups).
+		let archivedCost = 0;
+		for (const entry of archivedRaw) {
+			archivedCost += sessionEntryUsageCost(entry);
+		}
+
+		const usedIds = new Set<string>(keepIds);
+		const makeFreshId = (): string => {
+			const id = generateId(usedIds);
+			usedIds.add(id);
+			return id;
+		};
+
+		// Preserve active model, thinking level, display name, cumulative system/tool loadout,
+		// and custom extension state from the archived prefix so `buildSessionProjection()`,
+		// `getSessionName()`, `_restoreToolsFromTranscript()`, and `codemode` store stay identical.
+		const prefix = branch.slice(0, keepStartIdx);
+		const prefixSettings = getSessionContextSettings(prefix);
+		const prevSessionName = this.getSessionName();
+		const keptHasSessionInfo = keptRaw.some((e) => e.type === "session_info");
+
+		let lastPrefixSnapIdx = -1;
+		for (let i = 0; i < prefix.length; i++) {
+			const entry = prefix[i]!;
+			if (entry.type === "compaction" && entry.systemMessage) {
+				lastPrefixSnapIdx = i;
+			}
+		}
+		const prefixSystemMessages: SystemMessage[] = [];
+		if (lastPrefixSnapIdx >= 0) {
+			prefixSystemMessages.push((prefix[lastPrefixSnapIdx] as CompactionEntry).systemMessage!);
+			for (let i = lastPrefixSnapIdx + 1; i < prefix.length; i++) {
+				const entry = prefix[i]!;
+				if (entry.type === "message" && entry.message.role === "system") {
+					prefixSystemMessages.push(entry.message);
+				}
+			}
+		} else {
+			for (const entry of prefix) {
+				if (entry.type === "message" && entry.message.role === "system") {
+					prefixSystemMessages.push(entry.message);
+				}
+			}
+		}
+		const prefixSystem = getCurrentSystemMessage(prefixSystemMessages);
+		const prefixMentionedTools = new Set<string>();
+		for (const entry of prefix) {
+			const msg =
+				entry.type === "message" && entry.message.role === "system"
+					? entry.message
+					: entry.type === "compaction"
+						? entry.systemMessage
+						: undefined;
+			if (!msg) continue;
+			for (const tool of msg.toolsAdded ?? []) prefixMentionedTools.add(tool.name);
+			for (const tool of msg.toolsRemoved ?? []) prefixMentionedTools.add(tool.name);
+		}
+
+		const codemodeStore: Record<string, unknown> = {};
+		let sawCodemodeStore = false;
+		const latestOtherCustom = new Map<string, CustomEntry>();
+		const keptCustomTypes = new Set(
+			keptRaw.filter((e): e is CustomEntry => e.type === "custom").map((e) => e.customType),
+		);
+		for (const entry of prefix) {
+			if (entry.type !== "custom") continue;
+			if (entry.customType === "codemode-store" && entry.data && typeof entry.data === "object") {
+				const data = entry.data as { set?: Record<string, unknown>; delete?: string[] };
+				if (data.set && typeof data.set === "object") {
+					for (const [key, value] of Object.entries(data.set)) {
+						codemodeStore[key] = value;
+						sawCodemodeStore = true;
+					}
+				}
+				if (Array.isArray(data.delete)) {
+					for (const key of data.delete) delete codemodeStore[key];
+				}
+			} else if (!keptCustomTypes.has(entry.customType)) {
+				latestOtherCustom.set(entry.customType, entry);
+			}
+		}
+
+		const preamble: SessionEntry[] = [];
+		let preambleParentId: string | null = null;
+		const pushPreamble = (entry: SessionEntry): void => {
+			preamble.push(entry);
+			preambleParentId = entry.id;
+		};
+
+		if (prevSessionName !== undefined && !keptHasSessionInfo) {
+			pushPreamble({
+				type: "session_info",
+				id: makeFreshId(),
+				parentId: preambleParentId,
+				timestamp: keepRoot.timestamp,
+				name: prevSessionName,
+			});
+		}
+		if (prefixSettings.model) {
+			pushPreamble({
+				type: "model_change",
+				id: makeFreshId(),
+				parentId: preambleParentId,
+				timestamp: keepRoot.timestamp,
+				provider: prefixSettings.model.provider,
+				modelId: prefixSettings.model.modelId,
+			});
+		}
+		if (prefixSettings.thinkingLevel && prefixSettings.thinkingLevel !== "off") {
+			pushPreamble({
+				type: "thinking_level_change",
+				id: makeFreshId(),
+				parentId: preambleParentId,
+				timestamp: keepRoot.timestamp,
+				thinkingLevel: prefixSettings.thinkingLevel,
+			});
+		}
+		if (prefixSystem) {
+			const activeInPrefix = new Set((prefixSystem.toolsAdded ?? []).map((t) => t.name));
+			const removedInPrefix = [...prefixMentionedTools]
+				.filter((name) => !activeInPrefix.has(name))
+				.map((name) => ({ name }));
+			pushPreamble({
+				type: "message",
+				id: makeFreshId(),
+				parentId: preambleParentId,
+				timestamp: keepRoot.timestamp,
+				message: {
+					...prefixSystem,
+					...(removedInPrefix.length > 0 ? { toolsRemoved: removedInPrefix } : {}),
+					timestamp: new Date(keepRoot.timestamp).getTime(),
+				},
+			});
+		}
+		if (sawCodemodeStore && Object.keys(codemodeStore).length > 0) {
+			pushPreamble({
+				type: "custom",
+				id: makeFreshId(),
+				parentId: preambleParentId,
+				timestamp: keepRoot.timestamp,
+				customType: "codemode-store",
+				data: { set: codemodeStore, delete: [] },
+			});
+		}
+		for (const customEntry of latestOtherCustom.values()) {
+			pushPreamble({
+				...customEntry,
+				id: makeFreshId(),
+				parentId: preambleParentId,
+			});
+		}
+
+		const newFileEntries: FileEntry[] = [header];
+		if (archivedCost > 0) {
+			const costEntry: UsageEntry = {
+				type: "usage",
+				id: makeFreshId(),
+				parentId: null,
+				timestamp: keepRoot.timestamp,
+				kind: ARCHIVED_SESSION_COST_USAGE_KIND,
+				provider: "pi",
+				model: "archived",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						total: archivedCost,
+					},
+				},
+			};
+			newFileEntries.push(costEntry);
+		}
+		for (const entry of preamble) {
+			newFileEntries.push(entry);
+		}
+		for (const entry of keptRaw) {
+			if (entry.id === keepRoot.id) {
+				newFileEntries.push({ ...entry, parentId: preambleParentId });
+			} else {
+				newFileEntries.push(entry);
+			}
+		}
+
+		const writeJsonlBatched = (fd: number, rows: readonly FileEntry[]): void => {
+			let chunk = "";
+			const FLUSH_CHARS = 4 * 1024 * 1024;
+			for (const row of rows) {
+				chunk += `${JSON.stringify(row)}\n`;
+				if (chunk.length >= FLUSH_CHARS) {
+					writeFileSync(fd, chunk);
+					chunk = "";
+				}
+			}
+			if (chunk.length > 0) {
+				writeFileSync(fd, chunk);
+			}
+		};
+
+		// Step 1: Losslessly append archived entries to `<sessionFile>.archive` and fsync first.
+		const archiveFile = `${this.sessionFile}.archive`;
+		const archiveFd = openSync(archiveFile, "a");
+		try {
+			writeJsonlBatched(archiveFd, archivedToPersist);
+			fsyncSync(archiveFd);
+		} finally {
+			closeSync(archiveFd);
+		}
+
+		// Step 2: Atomically write the trimmed session file via temp file + fsync + rename.
+		const tmpFile = `${this.sessionFile}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`;
+		let renamed = false;
+		try {
+			const tmpFd = openSync(tmpFile, "wx");
+			try {
+				writeJsonlBatched(tmpFd, newFileEntries);
+				fsyncSync(tmpFd);
+			} finally {
+				closeSync(tmpFd);
+			}
+			renameSync(tmpFile, this.sessionFile);
+			renamed = true;
+		} finally {
+			if (!renamed && existsSync(tmpFile)) {
+				try {
+					unlinkSync(tmpFile);
+				} catch {
+					// Best-effort cleanup of temp file.
+				}
+			}
+		}
+
+		// Step 3: Swap in-memory state and preserve the active leaf pointer.
+		const previousLeafId = this.leafId;
+		this.fileEntries = newFileEntries;
+		this.sessionNameSeen = undefined;
+		this._buildIndex();
+		if (previousLeafId && this.byId.has(previousLeafId)) {
+			this.leafId = previousLeafId;
+		}
+
+		return {
+			archivedCount: archivedToPersist.length,
+			keptCount: newFileEntries.length - 1,
+			archiveFile,
+		};
 	}
 
 	/**

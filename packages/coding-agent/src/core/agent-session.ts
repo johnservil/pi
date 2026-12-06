@@ -1917,19 +1917,63 @@ export class AgentSession {
 	private _restoreToolsFromTranscript(modifiers: readonly string[] = []): void {
 		this._pendingToolNames.clear();
 		this._restoredToolNames.clear();
-		// All system messages on the branch, including those before a compaction. Compaction snapshots
-		// are derived from these, so replaying them gives the current loadout.
-		const systemMessages = this.sessionManager
-			.getBranch()
-			.flatMap((entry) => (entry.type === "message" && entry.message.role === "system" ? [entry.message] : []));
+		const branch = this.sessionManager.getBranch();
+		// Replay from the latest compaction snapshot (when present) plus any subsequent system
+		// deltas so trimmed or archived branches still restore the full loadout recorded by
+		// compaction, matching buildSessionProjection(). Fall back to raw system messages on
+		// legacy branches without compaction.systemMessage.
+		let lastCompactionSnapIdx = -1;
+		for (let i = 0; i < branch.length; i++) {
+			const entry = branch[i]!;
+			if (entry.type === "compaction" && entry.systemMessage) {
+				lastCompactionSnapIdx = i;
+			}
+		}
+		const systemMessages: SystemMessage[] = [];
+		if (lastCompactionSnapIdx >= 0) {
+			systemMessages.push((branch[lastCompactionSnapIdx] as CompactionEntry).systemMessage!);
+			for (let i = lastCompactionSnapIdx + 1; i < branch.length; i++) {
+				const entry = branch[i]!;
+				if (entry.type === "message" && entry.message.role === "system") {
+					systemMessages.push(entry.message);
+				}
+			}
+		} else {
+			for (const entry of branch) {
+				if (entry.type === "message" && entry.message.role === "system") {
+					systemMessages.push(entry.message);
+				}
+			}
+		}
 		// No recorded loadout: keep the current tools.
 		if (systemMessages.length === 0) return;
-		// Tools the branch ever added or removed. Removed tools stay inactive.
+		// Tools the branch ever added or removed (including before any compaction snapshot so
+		// extension tools explicitly removed before compaction stay inactive).
 		const mentioned = new Set(
-			systemMessages
-				.flatMap((message) => [...(message.toolsAdded ?? []), ...(message.toolsRemoved ?? [])])
+			branch
+				.flatMap((entry) => {
+					if (entry.type === "message" && entry.message.role === "system") {
+						return [...(entry.message.toolsAdded ?? []), ...(entry.message.toolsRemoved ?? [])];
+					}
+					if (entry.type === "compaction" && entry.systemMessage) {
+						return [
+							...(entry.systemMessage.toolsAdded ?? []),
+							...(entry.systemMessage.toolsRemoved ?? []),
+						];
+					}
+					return [];
+				})
 				.map((tool) => tool.name),
 		);
+		// A branch holding only prompt-section deltas (no initial system prompt and no tool
+		// declarations) never recorded a tool loadout; keep the current default tools instead
+		// of stripping built-in tools.
+		if (
+			mentioned.size === 0 &&
+			systemMessages.every((message) => contentText(message.content, "") === "" && !message.sections?.preamble)
+		) {
+			return;
+		}
 		// Extension tools the branch never mentioned were registered after it recorded its loadout, so
 		// they are activated like newly registered tools. Built-in tools follow `defaultTools` instead.
 		const newTools = [...this._toolRegistry.keys()].filter(
