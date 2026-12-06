@@ -38,7 +38,7 @@ import {
 	CURSOR_MARKER,
 	compositeTuiLine,
 	dispatchMouseEvent,
-	getParentContainer,
+	getParentContainers,
 	type OverlayHandle,
 	retargetMouseEvent,
 	setActiveTargetedRender,
@@ -1713,15 +1713,24 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const evict = new Set<Component>(this.dirtyComponents);
 			let allMatched = true;
 			for (const dirty of this.dirtyComponents) {
-				let cursor: Component | undefined = dirty;
+				const seen = new Set<Component>([dirty]);
+				const queue: Component[] = [dirty];
 				let dirtyMatched = false;
-				while (cursor) {
+				while (queue.length > 0) {
+					const cursor = queue.shift()!;
 					if (cursor !== dirty) ancestors.add(cursor);
 					evict.add(cursor);
 					if (this.currentLayout.renderCache.has(cursor)) {
 						dirtyMatched = true;
 					}
-					cursor = getParentContainer(cursor);
+					const parents = getParentContainers(cursor);
+					if (parents) {
+						for (const parent of parents) {
+							if (parent === (this as unknown as Component) || seen.has(parent)) continue;
+							seen.add(parent);
+							queue.push(parent);
+						}
+					}
 				}
 				if (!dirtyMatched) allMatched = false;
 			}

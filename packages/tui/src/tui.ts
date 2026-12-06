@@ -387,6 +387,11 @@ export function setActiveTargetedRender(scope: TargetedRenderScope | undefined):
 	activeTargetedRender = scope;
 }
 
+/** Return the active targeted-render scope during a `renderLayoutFrame()` pass, if any. */
+export function getActiveTargetedRender(): TargetedRenderScope | undefined {
+	return activeTargetedRender;
+}
+
 function sameLines(a: readonly string[], b: readonly string[]): boolean {
 	if (a === b) return true;
 	if (a.length !== b.length) return false;
@@ -476,11 +481,18 @@ export function dispatchMouseToChildLines(
 	return undefined;
 }
 
-const parentContainers = new WeakMap<Component, Container>();
+const parentContainers = new WeakMap<Component, Set<Container>>();
 
-/** Return the enclosing Container recorded by addChild(), if any. */
-export function getParentContainer(component: Component): Container | undefined {
+/** Return all enclosing Containers recorded by addChild(), if any. */
+export function getParentContainers(component: Component): ReadonlySet<Container> | undefined {
 	return parentContainers.get(component);
+}
+
+/** Return one enclosing Container recorded by addChild(), if any. */
+export function getParentContainer(component: Component): Container | undefined {
+	const parents = parentContainers.get(component);
+	if (!parents || parents.size === 0) return undefined;
+	return parents.values().next().value;
 }
 
 /**
@@ -492,23 +504,34 @@ export class Container implements Component {
 
 	addChild(component: Component): void {
 		this.children.push(component);
-		parentContainers.set(component, this);
+		let parents = parentContainers.get(component);
+		if (!parents) {
+			parents = new Set();
+			parentContainers.set(component, parents);
+		}
+		parents.add(this);
 	}
 
 	removeChild(component: Component): void {
 		const index = this.children.indexOf(component);
 		if (index !== -1) {
 			this.children.splice(index, 1);
-			if (parentContainers.get(component) === this) {
-				parentContainers.delete(component);
+			if (!this.children.includes(component)) {
+				const parents = parentContainers.get(component);
+				if (parents) {
+					parents.delete(this);
+					if (parents.size === 0) parentContainers.delete(component);
+				}
 			}
 		}
 	}
 
 	clear(): void {
 		for (const child of this.children) {
-			if (parentContainers.get(child) === this) {
-				parentContainers.delete(child);
+			const parents = parentContainers.get(child);
+			if (parents) {
+				parents.delete(this);
+				if (parents.size === 0) parentContainers.delete(child);
 			}
 		}
 		this.children = [];

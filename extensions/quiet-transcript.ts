@@ -27,7 +27,17 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import * as piTui from "@earendil-works/pi-tui";
 import { Container, ScrollView, visibleWidth, type Component } from "@earendil-works/pi-tui";
+
+type TargetedScope = {
+  readonly leaves: ReadonlySet<Component>;
+  readonly ancestors: ReadonlySet<Component>;
+  readonly all: ReadonlySet<Component>;
+};
+const getActiveTargetedRender = (
+  piTui as { getActiveTargetedRender?: () => TargetedScope | undefined }
+).getActiveTargetedRender;
 
 const THINK = "[think...]";
 const TOOL = "[tool...]";
@@ -256,6 +266,11 @@ export default function (pi: ExtensionAPI) {
     const before = known.children;
 
     // Ask each child what it gives, up to the first that gives something new.
+    // During a targeted `requestComponentRender()` pass on a strict ancestor
+    // transcript container, skip calling `give()` on untouched historical children.
+    const scope = getActiveTargetedRender?.();
+    const dirtyChildren =
+      scope && scope.ancestors.has(transcript) && !scope.leaves.has(transcript) ? scope.all : undefined;
     let lastAssistant: Pointed | undefined;
     let changed: Lines | string | undefined;
     let first = 0;
@@ -264,6 +279,7 @@ export default function (pi: ExtensionAPI) {
       if (child !== before[first]) break;
       const kind = kinds[first];
       if (kind === ASSISTANT) lastAssistant = child;
+      if (dirtyChildren && !dirtyChildren.has(child)) continue;
       const now = give(child, kind, width, known.shades);
       const then = gave[first];
       if (now !== then) {

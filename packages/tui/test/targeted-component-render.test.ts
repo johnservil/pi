@@ -4,7 +4,7 @@ import { Loader } from "../src/components/loader.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
 import { VStack } from "../src/components/v-stack.ts";
 import type { Terminal } from "../src/terminal.ts";
-import { type Component, Container } from "../src/tui.ts";
+import { type Component, Container, getActiveTargetedRender } from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 
 class RecordingTerminal implements Terminal {
@@ -297,6 +297,69 @@ describe("TuiAltScreen requestComponentRender", () => {
 		}
 		assert.equal(streamingBody.renderCalls, 6, "streaming leaf Container must re-render its own child each update");
 		assert.equal(tui.getScreenLines().some((l) => l.includes("partial reply token 5")), true);
+
+		tui.stop();
+	});
+
+	it("evicts VStack dock when editor grows even under dual mountInteractiveTui membership, and exposes getActiveTargetedRender()", async () => {
+		const terminal = new RecordingTerminal();
+		const tui = new TuiAltScreen(terminal, false);
+
+		const chatLine = new CountingLine("transcript");
+		const chat = new Container();
+		chat.addChild(chatLine);
+		const doc = new Container();
+		doc.addChild(chat);
+		const scroll = new ScrollView(doc, { follow: "end", primary: true });
+
+		class GrowingEditor implements Component {
+			lines = ["> line 1"];
+			renderCalls = 0;
+			sawScope = false;
+			invalidate(): void {}
+			render(_width: number): string[] {
+				this.renderCalls++;
+				if (getActiveTargetedRender()?.leaves.has(this)) this.sawScope = true;
+				return this.lines;
+			}
+		}
+		const editor = new GrowingEditor();
+		const editorContainer = new Container();
+		editorContainer.addChild(editor);
+		const footer = new CountingLine("footer");
+		const footerContainer = new Container();
+		footerContainer.addChild(footer);
+
+		const dock = new VStack([
+			{ component: editorContainer, shrink: 1, minSize: 1 },
+			{ component: footerContainer, shrink: 1, minSize: 1 },
+		]);
+		const root = new VStack([
+			{ component: scroll, basis: 0, grow: 1, shrink: 1, minSize: 1 },
+			{ component: dock, basis: "auto", grow: 0, shrink: 1, minSize: 1 },
+		]);
+
+		// Mirror InteractiveMode.mountInteractiveTui: add containers to tui as well as dock!
+		tui.addChild(doc);
+		tui.addChild(editorContainer);
+		tui.addChild(footerContainer);
+		tui.setLayoutRoot(root);
+		tui.start();
+		tui.renderNow();
+
+		assert.equal(chatLine.renderCalls, 1);
+
+		// Editor wraps from 1 line to 2 lines: dock MUST be evicted so both lines appear,
+		// while transcript stays completely cached.
+		editor.lines = ["> line 1", "> line 2"];
+		tui.requestComponentRender(editor);
+		await flushRender(20);
+
+		assert.equal(chatLine.renderCalls, 1, "transcript must stay cached when editor wraps");
+		assert.equal(editor.sawScope, true, "getActiveTargetedRender() must be visible during targeted render");
+		const screen = tui.getScreenLines();
+		assert.equal(screen.some((l) => l.includes("> line 1")), true);
+		assert.equal(screen.some((l) => l.includes("> line 2")), true);
 
 		tui.stop();
 	});
