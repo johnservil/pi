@@ -1,4 +1,4 @@
-import type { TUI } from "../tui.ts";
+import type { Component, TUI } from "../tui.ts";
 import { Text } from "./text.ts";
 
 export interface LoaderIndicatorOptions {
@@ -6,6 +6,8 @@ export interface LoaderIndicatorOptions {
 	frames?: string[];
 	/** Frame interval in milliseconds for animated indicators. */
 	intervalMs?: number;
+	/** Host component to target for redraws when embedded outside a Container (e.g. inside an Editor border). */
+	renderTarget?: Component;
 }
 
 const DEFAULT_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -20,6 +22,7 @@ export class Loader extends Text {
 	private currentFrame = 0;
 	private intervalId: NodeJS.Timeout | null = null;
 	private ui: TUI | null = null;
+	private renderTarget: Component | undefined;
 	private renderIndicatorVerbatim = false;
 	private spinnerColorFn: (str: string) => string;
 	private messageColorFn: (str: string) => string;
@@ -37,6 +40,7 @@ export class Loader extends Text {
 		this.spinnerColorFn = spinnerColorFn;
 		this.messageColorFn = messageColorFn;
 		this.message = message;
+		this.renderTarget = indicator?.renderTarget;
 		this.setIndicator(indicator);
 	}
 
@@ -59,6 +63,11 @@ export class Loader extends Text {
 	setMessage(message: string): void {
 		this.message = message;
 		this.updateDisplay();
+	}
+
+	/** Route targeted redraws to an enclosing host component (e.g. an Editor embedding this spinner in its border). */
+	setRenderTarget(target: Component | undefined): void {
+		this.renderTarget = target;
 	}
 
 	override invalidate(): void {
@@ -96,7 +105,7 @@ export class Loader extends Text {
 		this.setText(`${indicator}${this.messageColorFn(this.message)}`);
 		if (this.ui) {
 			if (this.ui.requestComponentRender) {
-				this.ui.requestComponentRender(this);
+				this.ui.requestComponentRender(this.renderTarget ?? this);
 			} else {
 				this.ui.requestRender();
 			}

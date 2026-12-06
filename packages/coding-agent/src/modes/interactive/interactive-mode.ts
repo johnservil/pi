@@ -2504,12 +2504,20 @@ export class InteractiveMode {
 	 */
 	private setExtensionStatus(key: string, text: string | undefined): void {
 		this.footerDataProvider.setExtensionStatus(key, text);
-		this.ui.requestRender();
+		if (this.ui.requestComponentRender) {
+			this.ui.requestComponentRender(this.footerContainer);
+		} else {
+			this.ui.requestRender();
+		}
 	}
 
 	private setEditorWorkingStatusIndicator(indicator: StatusIndicator | undefined): boolean {
 		this.defaultEditor.setWorkingStatusIndicator(undefined);
-		if (!isEmbeddedStatus(this.editor)) return false;
+		if (!isEmbeddedStatus(this.editor)) {
+			indicator?.setRenderTarget(undefined);
+			return false;
+		}
+		indicator?.setRenderTarget(this.editor as Component);
 		this.editor.setWorkingStatusIndicator(indicator);
 		return true;
 	}
@@ -2549,15 +2557,19 @@ export class InteractiveMode {
 	}
 
 	private showWorkingStatusIndicator(): void {
-		const colorFn = isEmbeddedStatus(this.editor)
+		const embedded = isEmbeddedStatus(this.editor);
+		const colorFn = embedded
 			? (text: string) =>
 					(this.editor.borderColor ?? theme.getThinkingBorderColor(this.session.thinkingLevel || "off"))(text)
 			: undefined;
+		const indicatorOptions = embedded
+			? { ...this.workingIndicatorOptions, renderTarget: this.editor as Component }
+			: this.workingIndicatorOptions;
 		this.showStatusIndicator(
 			new WorkingStatusIndicator(
 				this.ui,
 				this.workingMessage ?? this.defaultWorkingMessage,
-				this.workingIndicatorOptions,
+				indicatorOptions,
 				colorFn,
 			),
 		);

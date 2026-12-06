@@ -207,23 +207,37 @@ describe("TuiAltScreen requestComponentRender", () => {
 		assert.equal(chatLine.renderCalls, 1);
 		assert.equal(editor.renderCalls, 1);
 
-		// Simulate typing 3 characters: transcript must stay cached (renderCalls === 1).
-		onInputCb?.("a");
-		await flushRender(5);
-		onInputCb?.("b");
-		await flushRender(5);
-		onInputCb?.("c");
-		await flushRender(5);
+		let embeddedLoader: Loader | undefined;
+		try {
+			// Simulate typing 3 characters: transcript must stay cached (renderCalls === 1).
+			onInputCb?.("a");
+			await flushRender(5);
+			onInputCb?.("b");
+			await flushRender(5);
+			onInputCb?.("c");
+			await flushRender(5);
 
-		assert.equal(chatLine.renderCalls, 1, "typing must not re-render unchanged transcript");
-		assert.equal(editor.renderCalls, 4, "focused editor must re-render on each keystroke");
-		assert.equal(tui.getScreenLines()[terminal.rows - 1]?.includes("> abc"), true);
+			assert.equal(chatLine.renderCalls, 1, "typing must not re-render unchanged transcript");
+			assert.equal(editor.renderCalls, 4, "focused editor must re-render on each keystroke");
+			assert.equal(tui.getScreenLines()[terminal.rows - 1]?.includes("> abc"), true);
 
-		// Wait for at least one Loader spinner tick: transcript must still stay cached.
-		await flushRender(110);
-		assert.equal(chatLine.renderCalls, 1, "Loader spinner ticks must not re-render unchanged transcript");
+			// Wait for at least one Loader spinner tick: transcript must still stay cached.
+			await flushRender(110);
+			assert.equal(chatLine.renderCalls, 1, "Loader spinner ticks must not re-render unchanged transcript");
 
-		loader.stop();
-		tui.stop();
+			loader.stop();
+
+			// Embedded Loader (not in any Container, e.g. rendered inside editor top border):
+			// renderTarget routes construction and ticks to editorContainer without touching transcript.
+			embeddedLoader = new Loader(tui, (s) => s, (s) => s, "Embedded...", { renderTarget: editor });
+			const editorCallsBefore = editor.renderCalls;
+			await flushRender(110);
+			assert.equal(chatLine.renderCalls, 1, "embedded Loader ticks must not re-render unchanged transcript");
+			assert.equal(editor.renderCalls > editorCallsBefore, true, "embedded Loader must re-render host editor");
+		} finally {
+			loader.stop();
+			embeddedLoader?.stop();
+			tui.stop();
+		}
 	});
 });
