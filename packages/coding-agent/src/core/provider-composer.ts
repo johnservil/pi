@@ -260,28 +260,50 @@ function findModelDefaults(models: readonly AnyModel[], modelId: string, api?: A
 	);
 }
 
-function findExtensionModelDefaults(
-	models: readonly AnyModel[],
-	definition: ProviderModelConfig,
-): AnyModel | undefined {
+interface ExtensionModelIndex {
+	byTypeId: Map<string, AnyModel>;
+	byTypeApi: Map<string, AnyModel>;
+	firstOpenAIChat: AnyModel | undefined;
+	firstByType: Map<string, AnyModel>;
+}
+
+function buildExtensionModelIndex(models: readonly AnyModel[]): ExtensionModelIndex {
+	const byTypeId = new Map<string, AnyModel>();
+	const byTypeApi = new Map<string, AnyModel>();
+	const firstByType = new Map<string, AnyModel>();
+	let firstOpenAIChat: AnyModel | undefined;
+	for (const model of models) {
+		const type = model.type ?? "chat";
+		const idKey = `${type}\0${model.id}`;
+		if (!byTypeId.has(idKey)) byTypeId.set(idKey, model);
+		const apiKey = `${type}\0${model.api}`;
+		if (!byTypeApi.has(apiKey)) byTypeApi.set(apiKey, model);
+		if (!firstByType.has(type)) firstByType.set(type, model);
+		if (type === "chat" && firstOpenAIChat === undefined && model.api === "openai-completions") {
+			firstOpenAIChat = model;
+		}
+	}
+	return { byTypeId, byTypeApi, firstOpenAIChat, firstByType };
+}
+
+function findExtensionModelDefaults(index: ExtensionModelIndex, definition: ProviderModelConfig): AnyModel | undefined {
 	const type = definition.type ?? "chat";
-	const candidates = models.filter((model) => isModelType(model, type));
 	return (
-		candidates.find((model) => model.id === definition.id) ??
-		(definition.api ? candidates.find((model) => model.api === definition.api) : undefined) ??
-		(type === "chat" ? candidates.find((model) => model.api === "openai-completions") : undefined) ??
-		candidates[0]
+		index.byTypeId.get(`${type}\0${definition.id}`) ??
+		(definition.api ? index.byTypeApi.get(`${type}\0${definition.api}`) : undefined) ??
+		(type === "chat" ? index.firstOpenAIChat : undefined) ??
+		index.firstByType.get(type)
 	);
 }
 
 function extensionModelFromDefinition(
 	providerId: string,
-	models: readonly AnyModel[],
+	index: ExtensionModelIndex,
 	config: ProviderConfigInput,
 	definition: ProviderModelConfig,
 ): AnyModel {
 	const type = definition.type ?? "chat";
-	const defaults = findExtensionModelDefaults(models, definition);
+	const defaults = findExtensionModelDefaults(index, definition);
 	const api = definition.api ?? (type === "chat" ? config.api : undefined) ?? defaults?.api;
 	if (!api) {
 		throw new Error(
@@ -352,7 +374,8 @@ function applyExtension(
 	if (!config.models) {
 		return config.baseUrl ? models.map((model) => ({ ...model, baseUrl: config.baseUrl! })) : [...models];
 	}
-	return config.models.map((definition) => extensionModelFromDefinition(providerId, models, config, definition));
+	const index = buildExtensionModelIndex(models);
+	return config.models.map((definition) => extensionModelFromDefinition(providerId, index, config, definition));
 }
 
 function adaptOAuth(config: ExtensionOAuthConfig): OAuthAuth {
@@ -543,6 +566,15 @@ export function validateExtensionProvider(
 	applyExtension(providerId, applyModelsJson(providerId, getAllProviderModels(base), modelsConfig), extension);
 }
 
+function sameModelRefs(a: readonly AnyModel[], b: readonly AnyModel[]): boolean {
+	if (a === b) return true;
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
 /** Compose built-in, models.json, and extension layers without reading credentials. */
 export function composeModelProvider(
 	providerId: string,
@@ -555,14 +587,25 @@ export function composeModelProvider(
 	let refreshedExtensionModels: ProviderConfigInput["models"];
 	const currentExtension = (): ProviderConfigInput | undefined =>
 		extension && refreshedExtensionModels ? { ...extension, models: refreshedExtensionModels } : extension;
+	let cachedBaseModels: readonly AnyModel[] | undefined;
+	let cachedRefreshedExtensionModels: ProviderConfigInput["models"];
+	let cachedOAuthCredential: OAuthCredentials | undefined;
+	let cachedAllModels: readonly AnyModel[] | undefined;
+	let cachedChatModels: readonly Model<Api>[] | undefined;
 	// models.json modelOverrides are the topmost user-config layer: they apply once,
 	// after custom-model upserts, extension model replacement, and legacy OAuth projection.
-	const getAllModels = (): AnyModel[] => {
-		let models = applyExtension(
-			providerId,
-			applyModelsJson(providerId, getAllProviderModels(base), config),
-			currentExtension(),
-		);
+	const getAllModels = (): readonly AnyModel[] => {
+		const baseModels = getAllProviderModels(base);
+		if (
+			cachedAllModels &&
+			cachedBaseModels &&
+			cachedRefreshedExtensionModels === refreshedExtensionModels &&
+			cachedOAuthCredential === extensionOAuthCredential &&
+			sameModelRefs(baseModels, cachedBaseModels)
+		) {
+			return cachedAllModels;
+		}
+		let models = applyExtension(providerId, applyModelsJson(providerId, baseModels, config), currentExtension());
 		if (extensionOAuthCredential && extension?.oauth?.modifyModels) {
 			// The extension hook is chat-only; other model types pass through untouched.
 			models = [
@@ -573,10 +616,23 @@ export function composeModelProvider(
 				...models.filter((model) => !isModelType(model, "chat")),
 			];
 		}
-		return models.map((model) => {
+		const resolved = models.map((model) => {
 			const override = config?.modelOverrides?.[model.id];
 			return override && isModelType(model, "chat") ? applyModelOverride(model, override) : model;
 		});
+		cachedBaseModels = baseModels;
+		cachedRefreshedExtensionModels = refreshedExtensionModels;
+		cachedOAuthCredential = extensionOAuthCredential;
+		cachedAllModels = resolved;
+		cachedChatModels = undefined;
+		return resolved;
+	};
+	const getChatModels = (): readonly Model<Api>[] => {
+		const all = getAllModels();
+		if (cachedChatModels && cachedAllModels === all) return cachedChatModels;
+		const chat = all.filter((model): model is Model<Api> => isModelType(model, "chat"));
+		cachedChatModels = chat;
+		return chat;
 	};
 	// Validate eagerly so registration/reload reports structural errors immediately.
 	getAllModels();
@@ -618,7 +674,7 @@ export function composeModelProvider(
 		baseUrl: extension?.baseUrl ?? config?.baseUrl ?? base?.baseUrl,
 		headers: base?.headers,
 		auth: { ...(apiKey ? { apiKey } : {}), ...(oauth ? { oauth } : {}) },
-		getModels: () => getAllModels().filter((model) => isModelType(model, "chat")),
+		getModels: getChatModels,
 		getAllModels,
 		// Extension hooks read context.credential, so they need the default credential refresh.
 		refreshModelsAuth:

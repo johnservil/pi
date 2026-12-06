@@ -174,4 +174,47 @@ describe("detectCacheMiss", () => {
 	it("returns undefined for the first turn of a session", () => {
 		expect(detectCacheMiss([], turn1, models)).toBeUndefined();
 	});
+
+	it("skips pre-compaction history without calling models.getModel for historical turns", () => {
+		let lookups = 0;
+		const countingModels: ModelPriceSource = {
+			getModel(provider, modelId) {
+				lookups++;
+				return models.getModel(provider, modelId);
+			},
+		};
+		const oldMiss = assistant({ cacheWrite: 110_000, cost: { cacheWrite: 0.4125 }, timestamp: 300_000 });
+		const postCompactionTurn = assistant({
+			cacheRead: 50_000,
+			cacheWrite: 1_000,
+			cost: { cacheRead: 0.015, cacheWrite: 0.00375 },
+			timestamp: 400_000,
+		});
+		const currentMiss = assistant({ cacheWrite: 60_000, cost: { cacheWrite: 0.225 }, timestamp: 900_000 });
+		const entries: SessionEntry[] = [
+			entry(turn1),
+			entry(oldMiss),
+			{
+				type: "compaction",
+				id: "c1",
+				parentId: null,
+				timestamp: new Date(350_000).toISOString(),
+				summary: "s",
+				firstKeptEntryId: "k1",
+				tokensBefore: 100_000,
+			},
+			entry(postCompactionTurn),
+		];
+		const got = detectCacheMiss(entries, currentMiss, countingModels);
+		expect(got?.missedTokens).toBe(51_000);
+		expect(got?.idleMs).toBe(500_000);
+		// Only the current miss needs pricing; historical misses before compaction are not re-evaluated.
+		expect(lookups).toBe(1);
+
+		// collectCacheMisses caches model lookups per unique provider/model pair.
+		lookups = 0;
+		const allMisses = collectCacheMisses([...entries, entry(currentMiss)], countingModels);
+		expect(allMisses.get(currentMiss)?.missedTokens).toBe(51_000);
+		expect(lookups).toBe(1);
+	});
 });

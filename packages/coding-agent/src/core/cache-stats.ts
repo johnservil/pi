@@ -101,10 +101,24 @@ function asPreviousRequest(message: AssistantMessage, reportedCache: boolean): P
 	};
 }
 
+function cachedPriceSource(models: ModelPriceSource): ModelPriceSource {
+	const cache = new Map<string, { cost: { cacheRead: number } } | undefined>();
+	return {
+		getModel(provider: string, modelId: string) {
+			const key = `${provider}\0${modelId}`;
+			if (cache.has(key)) return cache.get(key);
+			const model = models.getModel(provider, modelId);
+			cache.set(key, model);
+			return model;
+		},
+	};
+}
+
 function scan(
 	entries: SessionEntry[],
 	models: ModelPriceSource,
 ): { prev: PreviousRequest | undefined; totals: CacheWasteTotals; misses: Map<AssistantMessage, CacheMiss> } {
+	const priceSource = cachedPriceSource(models);
 	let prev: PreviousRequest | undefined;
 	const totals: CacheWasteTotals = { missedTokens: 0, missedCost: 0, missCount: 0 };
 	const misses = new Map<AssistantMessage, CacheMiss>();
@@ -128,7 +142,7 @@ function scan(
 				};
 			}
 		} else if (entry.type === "message" && entry.message.role === "assistant") {
-			const miss = detectMiss(prev, entry.message, models);
+			const miss = detectMiss(prev, entry.message, priceSource);
 			if (miss) {
 				totals.missedTokens += miss.missedTokens;
 				totals.missedCost += miss.missedCost;
@@ -164,11 +178,40 @@ export function collectCacheMisses(
 /**
  * Detect a cache miss on a just-completed assistant message.
  * `entries` must not yet contain `message` (message_end fires before persistence).
+ *
+ * Only scans the active segment after the latest compaction/branch_summary so
+ * long sessions stay O(entries since last compaction) instead of scanning every
+ * historical turn on every `message_end`.
  */
 export function detectCacheMiss(
 	entries: SessionEntry[],
 	message: AssistantMessage,
 	models: ModelPriceSource,
 ): CacheMiss | undefined {
-	return detectMiss(scan(entries, models).prev, message, models);
+	let start = 0;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const type = entries[i]!.type;
+		if (type === "compaction" || type === "branch_summary") {
+			start = i + 1;
+			break;
+		}
+	}
+	let prev: PreviousRequest | undefined;
+	for (let i = start; i < entries.length; i++) {
+		const entry = entries[i]!;
+		if (entry.type === "usage" && entry.kind === "cache_warm") {
+			const promptTokens = entry.usage.input + entry.usage.cacheRead + entry.usage.cacheWrite;
+			if (promptTokens > 0) {
+				prev = {
+					promptTokens,
+					modelKey: `${entry.provider}/${entry.model}`,
+					timestamp: Date.parse(entry.timestamp),
+					reportedCache: true,
+				};
+			}
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			prev = asPreviousRequest(entry.message, prev?.reportedCache ?? false) ?? prev;
+		}
+	}
+	return detectMiss(prev, message, models);
 }

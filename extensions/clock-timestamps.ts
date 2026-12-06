@@ -1,4 +1,4 @@
-// Version: 2026-12-06.2
+// Version: 2026-12-06.3
 // Single-row status bar with live minute clock (replacing token/cache clutter)
 // and per-event timestamps for Pi's TUI.
 //
@@ -31,10 +31,26 @@ const MAX_LIVE_CACHE = 512;
 
 const pad2 = (n: number): string => (n < 10 ? `0${n}` : `${n}`);
 
-function tzLabel(d: Date): string {
+const TZ_FORMATTER = (() => {
   try {
-    const parts = new Intl.DateTimeFormat("en-US", { timeZoneName: "short" }).formatToParts(d);
-    return parts.find((p) => p.type === "timeZoneName")?.value ?? "UTC";
+    return new Intl.DateTimeFormat("en-US", { timeZoneName: "short" });
+  } catch {
+    return undefined;
+  }
+})();
+let cachedTzHourKey = -1;
+let cachedTzValue = "UTC";
+
+function tzLabel(d: Date): string {
+  const hourKey = Math.floor(d.getTime() / 3_600_000);
+  if (hourKey === cachedTzHourKey) return cachedTzValue;
+  if (!TZ_FORMATTER) return "UTC";
+  try {
+    const parts = TZ_FORMATTER.formatToParts(d);
+    const label = parts.find((p) => p.type === "timeZoneName")?.value ?? "UTC";
+    cachedTzHourKey = hourKey;
+    cachedTzValue = label;
+    return label;
   } catch {
     return "UTC";
   }

@@ -4429,15 +4429,18 @@ export class InteractiveMode {
 
 		// Providers report a withheld block again on every later request that replays it, so only
 		// a count above the previous response's means new losses. message_end reaches the UI before
-		// the current message is persisted, so the branch's last assistant message is the previous response.
-		const branch = this.sessionManager.getBranch();
-		for (let i = branch.length - 1; i >= 0; i--) {
-			const entry = branch[i];
+		// the current message is persisted, so walk parent links backward from the leaf instead
+		// of materializing the full branch array.
+		let cursorId = this.sessionManager.getLeafId();
+		while (cursorId) {
+			const entry = this.sessionManager.getEntry(cursorId);
+			if (!entry) break;
 			if (entry.type === "message" && entry.message.role === "assistant") {
 				const previous = getDroppedReasoning(entry.message);
 				if (previous?.diagnostic === dropped.diagnostic && dropped.count <= previous.count) return;
 				break;
 			}
+			cursorId = entry.parentId;
 		}
 
 		const { provider, noun: nouns } = dropped.diagnostic;
