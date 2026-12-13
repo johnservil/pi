@@ -2381,4 +2381,38 @@ describe("TuiAltScreen", () => {
 		assert.ok(tui.viewportTop < topWithoutMenu);
 		tui.stop();
 	});
+
+	it("reuses cached transcript output during mouse press, drag selection, release, and focus-out", async () => {
+		const terminal = new VirtualTerminal(30, 6);
+		let renderCount = 0;
+		const transcript: Component = {
+			render: () => {
+				renderCount += 1;
+				return Array.from({ length: 20 }, (_, i) => `transcript line ${i + 1}`);
+			},
+			invalidate: () => {},
+		};
+		const tui = new TuiAltScreen(terminal, false, undefined, { copyOnSelect: true, copySelection: async () => true });
+		tui.addChild(transcript);
+		tui.start();
+		await terminal.waitForRender();
+		assert.strictEqual(renderCount, 1);
+
+		// Press, drag across 3 columns, release (triggers selection highlight + copy flash), then focus-out.
+		terminal.sendInput("\x1b[<0;2;2M");
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[<32;8;2M");
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[<0;8;2m");
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[O");
+		await terminal.waitForRender();
+
+		assert.strictEqual(
+			renderCount,
+			1,
+			"selection press/drag/release/flash/focus-out should use requestViewRender() without re-rendering transcript components",
+		);
+		tui.stop();
+	});
 });

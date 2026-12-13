@@ -272,7 +272,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			},
 		};
 		this.implicitScrollView = new ScrollView(this.implicitDocument, { follow: "end", primary: true });
-		this.flashes = new AltScreenFlashContainer(() => this.requestRender());
+		this.flashes = new AltScreenFlashContainer(() => this.requestViewRender());
 		this.wheelScroll = new WheelScrollAccelerator(options.wheelScrollLines ?? 1);
 		this.mouseEnabled = options.mouse ?? true;
 		this.searchMatchStyle = options.searchMatchStyle ?? ((text) => `\x1b[4m${text}\x1b[24m`);
@@ -713,7 +713,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				this.selectionFocus = undefined;
 				this.selectionGranularity = "character";
 				this.selectionInitialRange = undefined;
-				if (hadNonEmptyActiveSelection) this.requestRender();
+				if (hadNonEmptyActiveSelection) this.requestViewRender();
 			}
 			this.lastClick = undefined;
 			return { consume: true };
@@ -1365,7 +1365,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				} catch {
 					// URL activation is best-effort.
 				}
-				this.requestRender();
+				this.requestViewRender();
 				return;
 			}
 			if (isClick) {
@@ -1382,7 +1382,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				}
 			}
 			if (this.copyOnSelect) void this.copySelectionToClipboard();
-			this.requestRender();
+			this.requestViewRender();
 			return;
 		}
 		if ((event.button & 32) !== 0) {
@@ -1392,7 +1392,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.pressedUrl = undefined;
 			this.updateSelectionFocus(point);
 			this.updateSelectionAutoScroll(event);
-			this.requestRender();
+			this.requestViewRender();
 			return;
 		}
 		this.stopSelectionAutoScroll();
@@ -1416,7 +1416,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 					this.previousScreen[Math.max(0, Math.min(this.terminal.rows - 1, event.y))] ?? "",
 					Math.max(0, Math.min(this.terminal.columns - 1, event.x)),
 				);
-		this.requestRender();
+		this.requestViewRender();
 	}
 
 	private getSelectionBounds(): { start: SelectionPoint; end: SelectionPoint } | undefined {
