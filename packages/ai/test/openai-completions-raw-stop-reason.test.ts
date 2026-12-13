@@ -96,6 +96,39 @@ describe("OpenAI completions raw stop reasons", () => {
 		},
 	);
 
+	it.each(["MALFORMED_RESPONSE", "MALFORMED_FUNCTION_CALL", "SAFETY", "RECITATION"])(
+		"surfaces native_finish_reason=%s when OpenRouter sends finish_reason=error",
+		async (nativeFinishReason) => {
+			mockState.chunks = [
+				{
+					id: "gen-err-1",
+					choices: [{ index: 0, delta: {}, finish_reason: "error", native_finish_reason: nativeFinishReason }],
+				},
+			];
+
+			const message = await streamOpenAICompletions(model, context, { apiKey: "test" }).result();
+
+			expect(message.stopReason).toBe("error");
+			expect(message.rawStopReason).toBe(nativeFinishReason);
+			expect(message.errorMessage).toBe(`Provider native_finish_reason: ${nativeFinishReason}`);
+		},
+	);
+
+	it("keeps generic finish_reason=error when native_finish_reason is absent or unknown", async () => {
+		mockState.chunks = [
+			{
+				id: "gen-err-2",
+				choices: [{ index: 0, delta: {}, finish_reason: "error", native_finish_reason: "INTERNAL" }],
+			},
+		];
+
+		const message = await streamOpenAICompletions(model, context, { apiKey: "test" }).result();
+
+		expect(message.stopReason).toBe("error");
+		expect(message.rawStopReason).toBe("error");
+		expect(message.errorMessage).toBe("Provider finish_reason: error");
+	});
+
 	it.each(["STOP", "end_turn", "completed", "stop"])(
 		"keeps finish_reason=stop as a normal stop for non-error native_finish_reason=%s",
 		async (nativeFinishReason) => {

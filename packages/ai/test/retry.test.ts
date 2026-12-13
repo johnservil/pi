@@ -262,9 +262,10 @@ describe("provider retry classification", () => {
 		"The operation was aborted",
 		// Only Anthropic's internal error is retried, not other error types.
 		'{"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}',
-		// A refusal ends the stream with a finish reason other than `error`.
+		// A refusal ends the stream with a non-retryable finish reason or native_finish_reason.
 		"Provider finish_reason: content_filter",
 		"Provider native_finish_reason: SAFETY",
+		"Provider native_finish_reason: RECITATION",
 		// The quota exclusions are checked before the retryable patterns.
 		'{"type":"error","error":{"type":"api_error","message":"Monthly quota exceeded"}}',
 	])("does not retry: %s", (errorMessage) => {
