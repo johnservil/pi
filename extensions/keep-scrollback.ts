@@ -25,7 +25,7 @@
 //      entries, several days of work), configurable via
 //      `PI_KEEP_SCROLLBACK_COMPACTIONS` (0 = entire branch).
 //   3. Adds `/scrollback [N|all]` so the user can change the depth on the fly
-//      and immediately rebuild the transcript without restarting Pi.
+//      and rebuild the transcript when Pi is idle, without restarting Pi.
 //
 // Same safety contract as quiet-transcript.ts: replaces methods on
 // InteractiveMode.prototype while a TUI session is active, restores them on
@@ -106,12 +106,29 @@ export function makeCompactionSummaryMessage(summary: string, tokensBefore: numb
   };
 }
 
+const CHAIN_NEXT = Symbol.for("pi.ext.chain.next");
+type ChainedFn<T extends Function> = T & { [CHAIN_NEXT]?: T };
+
+function unlinkChain<O extends object, K extends keyof O>(obj: O, key: K, wrapper: ChainedFn<Function>): void {
+  const next = wrapper[CHAIN_NEXT];
+  if (!next) return;
+  if ((obj[key] as unknown) === wrapper) {
+    (obj[key] as unknown) = next;
+  } else {
+    let cur = obj[key] as unknown as ChainedFn<Function> | undefined;
+    while (cur && cur[CHAIN_NEXT] !== wrapper) cur = cur[CHAIN_NEXT];
+    if (cur) cur[CHAIN_NEXT] = next;
+  }
+  delete wrapper[CHAIN_NEXT];
+}
+
 export default function (pi: ExtensionAPI) {
   const proto = InteractiveMode.prototype as unknown as InteractiveModeInternals;
   let installed = false;
   let ui: ExtensionContext["ui"] | undefined;
   let maxCompactions = Number.isFinite(DEFAULT_COMPACTIONS) ? DEFAULT_COMPACTIONS : 5;
   let activeMode: InteractiveModeInternals | undefined;
+  let depthRequest = 0;
   let needsInitialBackfill = false;
 
   // Capture prototype methods lazily at install() time rather than module load
@@ -120,14 +137,16 @@ export default function (pi: ExtensionAPI) {
   let origRenderInitial: InteractiveModeInternals["renderInitialMessages"] | undefined;
   let origRebuildChat: InteractiveModeInternals["rebuildChatFromMessages"] | undefined;
   let origHandleEvent: InteractiveModeInternals["handleEvent"] | undefined;
-  let origShowStatus: InteractiveModeInternals["showStatus"] | undefined;
 
   const uninstall = () => {
+    if (!installed) return;
     installed = false;
+    depthRequest++;
+    activeMode = undefined;
     if (origRenderInitial && proto.renderInitialMessages === keepRenderInitial) proto.renderInitialMessages = origRenderInitial;
     if (origRebuildChat && proto.rebuildChatFromMessages === keepRebuildChat) proto.rebuildChatFromMessages = origRebuildChat;
     if (origHandleEvent && proto.handleEvent === keepHandleEvent) proto.handleEvent = origHandleEvent;
-    if (origShowStatus && proto.showStatus === captureShowStatus) proto.showStatus = origShowStatus;
+    unlinkChain(proto, "showStatus", captureShowStatus as ChainedFn<InteractiveModeInternals["showStatus"]>);
   };
 
   const fail = (error: unknown) => {
@@ -145,6 +164,18 @@ export default function (pi: ExtensionAPI) {
   function getChronologicalEntries(mode: InteractiveModeInternals): SessionEntry[] {
     const branch = mode.sessionManager.getBranch();
     return selectBranchEntries(branch, maxCompactions);
+  }
+
+  function exceedsMaxCompactions(branch: SessionEntry[]): boolean {
+    if (maxCompactions <= 0) return false;
+    let count = 0;
+    for (const e of branch) {
+      if (e?.type === "compaction") {
+        count += 1;
+        if (count > maxCompactions) return true;
+      }
+    }
+    return false;
   }
 
   function keepRenderInitial(this: InteractiveModeInternals): void {
@@ -175,6 +206,7 @@ export default function (pi: ExtensionAPI) {
     try {
       this.chatContainer.clear();
       this.renderSessionEntries(getChronologicalEntries(this));
+      this.ui?.requestRender();
     } catch (error) {
       fail(error);
       origRebuildChat?.call(this);
@@ -184,8 +216,16 @@ export default function (pi: ExtensionAPI) {
   async function keepHandleEvent(this: InteractiveModeInternals, event: Record<string, unknown>): Promise<void> {
     activeMode = this;
     try {
+      // Defense in depth: if another extension bypassed captureShowStatus after
+      // /reload, backfill pre-compaction scrollback on the first event.
+      if (needsInitialBackfill) {
+        needsInitialBackfill = false;
+        keepRebuildChat.call(this);
+      }
       // 1. Live auto/manual compaction completion: append the compaction
-      //    summary in place without clearing chatContainer!
+      //    summary in place while within maxCompactions; once the branch
+      //    exceeds maxCompactions, trim chatContainer to the configured window
+      //    so long sessions stay bounded in memory and layout cost.
       if (event.type === "compaction_end" && !event.aborted && event.result) {
         const origClear = this.chatContainer.clear;
         const origRender = this.renderSessionEntries;
@@ -203,12 +243,15 @@ export default function (pi: ExtensionAPI) {
           this.chatContainer.clear = origClear;
           this.renderSessionEntries = origRender;
         }
+        if (exceedsMaxCompactions(this.sessionManager.getBranch())) {
+          keepRebuildChat.call(this);
+        }
         return;
       }
 
       // 2. Boundary compaction via entry_appended (type === "compaction"):
-      //    Keep existing chatContainer contents, append the compaction summary,
-      //    and render only any entries appended AFTER the compaction boundary.
+      //    Keep existing chatContainer contents while within maxCompactions,
+      //    or trim cleanly to the last maxCompactions once exceeded.
       if (event.type === "entry_appended") {
         const entry = event.entry as SessionEntry | undefined;
         if (entry?.type === "compaction") {
@@ -217,24 +260,31 @@ export default function (pi: ExtensionAPI) {
           const branch = this.sessionManager.getBranch();
           const compactionIndex = branch.findIndex((e) => e.id === entry.id);
           const afterCompaction = compactionIndex >= 0 ? branch.slice(compactionIndex + 1) : [];
-          this.addMessageToChat(
-            makeCompactionSummaryMessage(
-              String(entry.summary ?? ""),
-              Number(entry.tokensBefore ?? 0),
-              entry.timestamp ?? new Date().toISOString(),
-            ),
-          );
-          if (entry.usage) {
-            this.addCompactionCostNotice({
-              type: "compaction_cost",
-              kind: "compaction",
-              usage: entry.usage,
-            });
-          }
-          if (afterCompaction.length > 0) {
-            this.renderSessionEntries(afterCompaction);
+          if (exceedsMaxCompactions(branch)) {
+            keepRebuildChat.call(this);
             for (const after of afterCompaction) {
               if (after.id) this.entriesRenderedByBoundaryCompaction?.add(after.id);
+            }
+          } else {
+            this.addMessageToChat(
+              makeCompactionSummaryMessage(
+                String(entry.summary ?? ""),
+                Number(entry.tokensBefore ?? 0),
+                entry.timestamp ?? new Date().toISOString(),
+              ),
+            );
+            if (entry.usage) {
+              this.addCompactionCostNotice({
+                type: "compaction_cost",
+                kind: "compaction",
+                usage: entry.usage,
+              });
+            }
+            if (afterCompaction.length > 0) {
+              this.renderSessionEntries(afterCompaction);
+              for (const after of afterCompaction) {
+                if (after.id) this.entriesRenderedByBoundaryCompaction?.add(after.id);
+              }
             }
           }
           this.footer.invalidate();
@@ -250,17 +300,19 @@ export default function (pi: ExtensionAPI) {
 
   function captureShowStatus(this: InteractiveModeInternals, message: string): void {
     activeMode = this;
-    origShowStatus?.call(this, message);
+    const next = (captureShowStatus as ChainedFn<InteractiveModeInternals["showStatus"]>)[CHAIN_NEXT];
+    next?.call(this, message);
     if (needsInitialBackfill) {
       needsInitialBackfill = false;
       // Rebuild once right after /reload so pre-compaction messages appear in
       // scrollback immediately (without having to run /scrollback).
-      setTimeout(() => {
+      queueMicrotask(() => {
         if (installed && activeMode) {
           keepRebuildChat.call(activeMode);
-          origShowStatus?.call(activeMode, message);
+          const curNext = (captureShowStatus as ChainedFn<InteractiveModeInternals["showStatus"]>)[CHAIN_NEXT];
+          curNext?.call(activeMode, message);
         }
-      }, 0);
+      });
     }
   }
 
@@ -269,7 +321,7 @@ export default function (pi: ExtensionAPI) {
     origRenderInitial = proto.renderInitialMessages;
     origRebuildChat = proto.rebuildChatFromMessages;
     origHandleEvent = proto.handleEvent;
-    origShowStatus = proto.showStatus;
+    (captureShowStatus as ChainedFn<InteractiveModeInternals["showStatus"]>)[CHAIN_NEXT] = proto.showStatus;
     installed = true;
     proto.renderInitialMessages = keepRenderInitial;
     proto.rebuildChatFromMessages = keepRebuildChat;
@@ -286,18 +338,29 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify(`keep-scrollback: showing ${label} (usage: /scrollback <N|all>)`, "info");
         return;
       }
-      if (arg === "all" || arg === "0") {
-        maxCompactions = 0;
-      } else {
-        const parsed = Number.parseInt(arg, 10);
-        if (!Number.isFinite(parsed) || parsed < 1) {
+      let depth = 0;
+      if (arg !== "all" && arg !== "0") {
+        depth = Number.parseInt(arg, 10);
+        if (!Number.isFinite(depth) || depth < 1) {
           ctx.ui.notify(`keep-scrollback: expected a positive number or "all", got "${arg}"`, "error");
           return;
         }
-        maxCompactions = parsed;
       }
+
+      // Pi displays a streaming reply before it saves it to the branch.
+      // Clearing now would detach the component that receives the rest.
+      const request = ++depthRequest;
+      if (activeMode && !ctx.isIdle()) {
+        ctx.ui.notify("keep-scrollback: will rebuild when Pi is idle", "info");
+        do {
+          await ctx.waitForIdle();
+          if (request !== depthRequest) return; // A newer request or session shutdown.
+        } while (!ctx.isIdle());
+      }
+      maxCompactions = depth;
       if (activeMode) {
         keepRebuildChat.call(activeMode);
+        if (!installed) return;
         const label = maxCompactions <= 0 ? "all compactions" : `last ${maxCompactions} compactions`;
         ctx.ui.notify(`keep-scrollback: rebuilt transcript (${label})`, "info");
       } else {

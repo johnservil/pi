@@ -158,6 +158,22 @@ const sameLines = (a: Lines, b: Lines): boolean => {
   return true;
 };
 
+const CHAIN_NEXT = Symbol.for("pi.ext.chain.next");
+type ChainedFn<T extends Function> = T & { [CHAIN_NEXT]?: T };
+
+function unlinkChain<O extends object, K extends keyof O>(obj: O, key: K, wrapper: ChainedFn<Function>): void {
+  const next = wrapper[CHAIN_NEXT];
+  if (!next) return;
+  if ((obj[key] as unknown) === wrapper) {
+    (obj[key] as unknown) = next;
+  } else {
+    let cur = obj[key] as unknown as ChainedFn<Function> | undefined;
+    while (cur && cur[CHAIN_NEXT] !== wrapper) cur = cur[CHAIN_NEXT];
+    if (cur) cur[CHAIN_NEXT] = next;
+  }
+  delete wrapper[CHAIN_NEXT];
+}
+
 export default function (pi: ExtensionAPI) {
   // Pi's loader reaches an imported name through a proxy at each use. These
   // are used for every block of every frame, so they are read once.
@@ -166,15 +182,17 @@ export default function (pi: ExtensionAPI) {
   const ToolCall = ToolExecutionComponent;
   const widthOf = visibleWidth;
 
-  const render = Container.prototype.render;
-  const updateLayout = ScrollView.prototype.updateLayout;
-  const footerRender = FooterComponent.prototype.render;
   const mode = InteractiveMode.prototype as unknown as {
     showStatus(message: string): void;
     hideThinkingBlock?: boolean;
     toolOutputExpanded?: boolean;
   };
-  const showStatus = mode.showStatus;
+  // Captured lazily inside install() (not at module load time) so wrappers
+  // chain cleanly with other extensions (e.g. keep-scrollback) across /reload
+  // regardless of load order.
+  let render: typeof Container.prototype.render | undefined;
+  let updateLayout: typeof ScrollView.prototype.updateLayout | undefined;
+  let footerRender: typeof FooterComponent.prototype.render | undefined;
   const flows = new WeakMap<Component, Flow>();
   const places = new WeakMap<ScrollView, { top: number; place?: Place }>();
   let ui: ExtensionContext["ui"] | undefined;
@@ -497,11 +515,12 @@ export default function (pi: ExtensionAPI) {
 
   let installed = false;
   const uninstall = () => {
+    if (!installed) return;
     installed = false;
-    if (Container.prototype.render === quietRender) Container.prototype.render = render;
-    if (ScrollView.prototype.updateLayout === quietLayout) ScrollView.prototype.updateLayout = updateLayout;
-    if (FooterComponent.prototype.render === quietFooter) FooterComponent.prototype.render = footerRender;
-    if (mode.showStatus === quietStatus) mode.showStatus = showStatus;
+    if (render && Container.prototype.render === quietRender) Container.prototype.render = render;
+    if (updateLayout && ScrollView.prototype.updateLayout === quietLayout) ScrollView.prototype.updateLayout = updateLayout;
+    if (footerRender && FooterComponent.prototype.render === quietFooter) FooterComponent.prototype.render = footerRender;
+    unlinkChain(mode, "showStatus", quietStatus as ChainedFn<typeof mode.showStatus>);
   };
   const fail = (error: unknown) => {
     if (!installed) return;
@@ -543,7 +562,7 @@ export default function (pi: ExtensionAPI) {
         flows.delete(this);
       }
     }
-    return render.call(this, width);
+    return render!.call(this, width);
   }
 
   // Fullscreen mode keeps a scroll position in rows. When rows above it
@@ -551,7 +570,7 @@ export default function (pi: ExtensionAPI) {
   function quietLayout(this: ScrollView, content: number, viewport: number, requestRender: () => void): void {
     const before = this.scrollTop;
     const following = this.isFollowingEnd;
-    updateLayout.call(this, content, viewport, requestRender);
+    updateLayout!.call(this, content, viewport, requestRender);
     try {
       const found = transcriptIn((this as unknown as { child: Component }).child);
       if (!found) return;
@@ -585,14 +604,14 @@ export default function (pi: ExtensionAPI) {
       if (typeof this.toolOutputExpanded === "boolean") toolsExpanded = this.toolOutputExpanded;
       this.ui?.requestRender();
     } else {
-      showStatus.call(this, message);
+      (quietStatus as ChainedFn<typeof mode.showStatus>)[CHAIN_NEXT]?.call(this, message);
     }
   }
 
   // Place the current think/tool state in the middle of the footer's stats row,
   // where there is spare width, rather than adding a new status line.
   function quietFooter(this: FooterComponent, width: number): Lines {
-    const drawn = footerRender.call(this, width);
+    const drawn = footerRender!.call(this, width);
     if (drawn.length < 2) return drawn;
     const think = thinkingHidden === undefined ? undefined : thinkingHidden ? "think:collapsed" : "think:expanded";
     const tools = (toolsExpanded ?? ui?.getToolsExpanded()) ? "tools:expanded" : "tools:collapsed";
@@ -617,6 +636,11 @@ export default function (pi: ExtensionAPI) {
   }
 
   const install = () => {
+    if (installed) return;
+    render = Container.prototype.render;
+    updateLayout = ScrollView.prototype.updateLayout;
+    footerRender = FooterComponent.prototype.render;
+    (quietStatus as ChainedFn<typeof mode.showStatus>)[CHAIN_NEXT] = mode.showStatus;
     installed = true;
     Container.prototype.render = quietRender;
     ScrollView.prototype.updateLayout = quietLayout;
