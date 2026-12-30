@@ -46,6 +46,7 @@ export const PARALLEL_OK_MARKER = "# tool-order: parallel-ok";
 export const TOOL_ORDER_BARRIER_SYMBOL = Symbol.for("ssf.pi.tool-order.barrier.v1");
 export const TOOL_ORDER_AWARE_SYMBOL = Symbol.for("ssf.pi.tool-order.aware.v1");
 export const TOOL_ORDER_BEFORE_EXECUTE_SYMBOL = Symbol.for("ssf.pi.tool-order.before-execute.v1");
+const BG_JOBS_BASH_EXECUTOR_SYMBOL = Symbol.for("ssf.pi.bg-jobs.bash-executor.v1");
 
 export interface ToolOrderBarrier {
 	waitBeforeExecute: (id: string, signal?: AbortSignal) => Promise<string | undefined>;
@@ -412,7 +413,14 @@ function wrapToolDefinition(def: ToolDefinition<any, any, any>, scheduler: ToolO
 						details: undefined,
 					};
 				}
-				const res = await def.execute(toolCallId, params, signal, onUpdate, ctx);
+				const bgBash =
+					def.name === "bash"
+						? (globalThis as Record<symbol, unknown>)[BG_JOBS_BASH_EXECUTOR_SYMBOL]
+						: undefined;
+				const res =
+					typeof bgBash === "function"
+						? await (bgBash as typeof def.execute)(toolCallId, params, signal, onUpdate, ctx)
+						: await def.execute(toolCallId, params, signal, onUpdate, ctx);
 				ok = (res as { isError?: boolean } | undefined)?.isError !== true;
 				if (!ok) errMsg = extractText(res);
 				return res;

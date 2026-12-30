@@ -51,6 +51,9 @@ import { type ExtensionAPI, type ExtensionContext, isToolCallEventType } from "@
 import { Type } from "typebox";
 
 const MAX_BASH_SLEEP_SECONDS = 10;
+const DEFAULT_AUTO_BG_SILENCE_S = 150;
+export const STAY_FG_MARKER = "# bg-jobs: stay-fg";
+export const BG_JOBS_BASH_EXECUTOR_SYMBOL = Symbol.for("ssf.pi.bg-jobs.bash-executor.v1");
 const LOG_DIR = join(homedir(), "tmp", "pi-bg-jobs");
 const MANIFEST_DIR = join(LOG_DIR, "manifests");
 const DONE_DIR = join(LOG_DIR, "done");
@@ -74,6 +77,11 @@ interface JobRecord {
 	startedAt: number;
 	finishedAt: number | null;
 	killOnShutdown?: boolean;
+	stallAfterMs?: number;
+	stallNotices?: number;
+	lastLogSize?: number;
+	lastActivityAt?: number;
+	lastStallNoticeAt?: number;
 }
 
 interface BatchRecord {
@@ -135,6 +143,8 @@ export interface ProcRow {
 	pid: number;
 	ppid: number;
 	pgid: number;
+	/** Instantaneous %CPU reported by `ps` (optional for synthetic test rows). */
+	cpu?: number;
 	/** `ps` state; a zombie's starts with Z. */
 	stat: string;
 	/** Start time as `ps` prints it: with the PID, the identity of a process. */
@@ -144,7 +154,7 @@ export interface ProcRow {
 
 /** Every process `ps` shows, by PID. Throws if `ps` cannot be run: a cancel must not pass for done unseen. */
 export function processTable(): Map<number, ProcRow> {
-	const out = spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,lstart=,args="], {
+	const out = spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,pcpu=,stat=,lstart=,args="], {
 		encoding: "utf8",
 		maxBuffer: 64 * 1024 * 1024,
 	});
@@ -153,12 +163,74 @@ export function processTable(): Map<number, ProcRow> {
 	}
 	const table = new Map<number, ProcRow>();
 	for (const line of out.stdout.split("\n")) {
-		const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s*(.*)$/.exec(line);
+		const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+([0-9.]+)\s+(\S+)\s+(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s*(.*)$/.exec(line);
 		if (!m) continue;
 		const pid = Number(m[1]);
-		table.set(pid, { pid, ppid: Number(m[2]), pgid: Number(m[3]), stat: m[4], started: m[5], args: m[6] });
+		table.set(pid, {
+			pid,
+			ppid: Number(m[2]),
+			pgid: Number(m[3]),
+			cpu: Number(m[4]),
+			stat: m[5],
+			started: m[6],
+			args: m[7],
+		});
 	}
 	return table;
+}
+
+export interface JobHealthSnapshot {
+	live: ProcRow[];
+	totalCpu: number;
+	silentMs: number | null;
+	summary: string;
+}
+
+/** Lightweight non-destructive health snapshot of a running job's process tree and log activity. */
+export function inspectJobHealth(rootPid: number | null, logPath?: string): JobHealthSnapshot {
+	let silentMs: number | null = null;
+	if (logPath && existsSync(logPath)) {
+		try {
+			silentMs = Math.max(0, Date.now() - statSync(logPath).mtimeMs);
+		} catch {
+			silentMs = null;
+		}
+	}
+	if (!rootPid || rootPid <= 0) {
+		return { live: [], totalCpu: 0, silentMs, summary: "0 live processes (no PID)" };
+	}
+	try {
+		const table = processTable();
+		const { live } = jobTree(rootPid, table, new Map(), protectedPids(table));
+		const totalCpu = live.reduce((acc, r) => acc + (typeof r.cpu === "number" && Number.isFinite(r.cpu) ? r.cpu : 0), 0);
+		const lines = [
+			`${live.length} live process${live.length === 1 ? "" : "es"}, total CPU ${totalCpu.toFixed(1)}%` +
+				(silentMs !== null ? `, log silent ${formatDuration(silentMs)}` : ""),
+		];
+		for (const row of live.slice(0, 8)) {
+			const cpuStr = typeof row.cpu === "number" ? `${row.cpu.toFixed(1)}%` : "?";
+			lines.push(`  - pid=${row.pid} ppid=${row.ppid} stat=${row.stat} cpu=${cpuStr} ${row.args.slice(0, 120)}`);
+		}
+		if (live.length > 8) {
+			lines.push(`  - ... (+${live.length - 8} more processes)`);
+		}
+		return { live, totalCpu, silentMs, summary: lines.join("\n") };
+	} catch (err: unknown) {
+		return {
+			live: [],
+			totalCpu: 0,
+			silentMs,
+			summary: `(health snapshot unavailable: ${(err as Error)?.message ?? err})`,
+		};
+	}
+}
+
+export function resolveAutoBgSilenceMs(): number {
+	const raw = process.env.PI_BG_AUTO_SILENCE_S;
+	if (raw === undefined || raw.trim() === "") return DEFAULT_AUTO_BG_SILENCE_S * 1000;
+	const n = Number(raw);
+	if (!Number.isFinite(n) || n <= 0) return 0;
+	return Math.round(n * 1000);
 }
 
 /** PIDs a cancel must never signal: this process and its ancestors, and PID 0 and 1. */
@@ -550,6 +622,49 @@ export default function (pi: ExtensionAPI) {
 		return { aliveRunning, ack };
 	}
 
+	function checkStalledJobs(): void {
+		const now = Date.now();
+		for (const j of jobs.values()) {
+			if (j.status !== "running" || !j.stallAfterMs || j.stallAfterMs <= 0) continue;
+			let size = j.lastLogSize ?? 0;
+			let mtime = j.lastActivityAt ?? j.startedAt;
+			if (existsSync(j.logPath)) {
+				try {
+					const st = statSync(j.logPath);
+					if (st.size !== size) {
+						size = st.size;
+						mtime = Math.max(mtime, st.mtimeMs, now);
+						j.lastLogSize = size;
+						j.lastActivityAt = mtime;
+						j.stallNotices = 0;
+						j.lastStallNoticeAt = undefined;
+						continue;
+					}
+				} catch {
+					// ignore transient stat error
+				}
+			}
+			const notices = j.stallNotices ?? 0;
+			const nextThreshold = j.stallAfterMs * Math.pow(2, Math.min(notices, 6));
+			const refTime = j.lastStallNoticeAt ?? j.lastActivityAt ?? j.startedAt;
+			if (now - refTime < nextThreshold) continue;
+			const health = inspectJobHealth(j.pid, j.logPath);
+			const silent = formatDuration(now - (j.lastActivityAt ?? j.startedAt));
+			const elapsed = formatDuration(now - j.startedAt);
+			const summary = [
+				`[bg-jobs: stall notice #${notices + 1} — STILL RUNNING, NOT killed] ${j.name} (${j.id})`,
+				`- pid=${j.pid ?? "?"}, elapsed=${elapsed}, silent=${silent}, log=${j.logPath}`,
+				`- health:\n${health.summary}`,
+				`- tail:\n${readTail(j.logPath, 2048)}`,
+				`Leave running to keep waiting (next check backs off to ${formatDuration(j.stallAfterMs * Math.pow(2, Math.min(notices + 1, 6)))}), or cancel with bg_cancel(jobId="${j.id}").`,
+			].join("\n");
+			if (notifyWake(summary, { kind: "stall-notice", jobId: j.id, batchId: j.batchId, notice: notices + 1 })) {
+				j.stallNotices = notices + 1;
+				j.lastStallNoticeAt = now;
+			}
+		}
+	}
+
 	function flushPendingNotifications(isCatchup: boolean): number {
 		if (disposed) return 0;
 		const { aliveRunning, ack } = reconcileFromDisk();
@@ -668,12 +783,17 @@ export default function (pi: ExtensionAPI) {
 			saveAckState(ack);
 		}
 
-		// Manage orphan liveness sweep: only run timer while detached running jobs exist.
+		// Manage orphan liveness & optional stall sweep: only run timer while detached running jobs exist.
 		if (aliveRunning > 0 && !orphanSweepTimer && !disposed) {
+			const hasFastStall = [...jobs.values()].some(
+				(j) => j.status === "running" && j.stallAfterMs && j.stallAfterMs < ORPHAN_SWEEP_MS,
+			);
+			const intervalMs = hasFastStall ? 250 : ORPHAN_SWEEP_MS;
 			orphanSweepTimer = setInterval(() => {
 				if (disposed) return;
+				checkStalledJobs();
 				flushPendingNotifications(false);
-			}, ORPHAN_SWEEP_MS);
+			}, intervalMs);
 			orphanSweepTimer.unref?.();
 		} else if (aliveRunning === 0 && orphanSweepTimer) {
 			clearInterval(orphanSweepTimer);
@@ -750,6 +870,247 @@ export default function (pi: ExtensionAPI) {
 		};
 	});
 
+	// 1b. Non-destructive foreground bash executor: runs a bash command in foreground,
+	//     streams live output, and if silent past `PI_BG_AUTO_SILENCE_S` (default 150s),
+	//     promotes it live into a detached bg-jobs handle WITHOUT killing it, returning
+	//     PID, jobId, elapsed/silent durations, tail, and a CPU%/process-tree health snapshot.
+	async function executeBashAutoBg(
+		_toolCallId: string,
+		params: { command?: string; timeout?: number },
+		signal?: AbortSignal,
+		onUpdate?: (partial: { content: { type: "text"; text: string }[]; details?: unknown }) => void,
+		ctx?: { cwd?: string },
+		opts?: { silenceMs?: number; pollMs?: number },
+	): Promise<{ content: { type: "text"; text: string }[]; details?: unknown; isError?: boolean }> {
+		const command = String(params?.command ?? "");
+		const cwd = ctx?.cwd ?? process.cwd();
+		const stayFg = command.includes(STAY_FG_MARKER);
+		const silenceMs = stayFg ? 0 : (opts?.silenceMs ?? resolveAutoBgSilenceMs());
+		const pollMs = opts?.pollMs ?? 200;
+
+		ensureDirs();
+		const batchId = nextId("batch");
+		const jobId = nextId("job");
+		const logPath = join(LOG_DIR, `${batchId}_fg_bash.log`);
+		const donePath = join(DONE_DIR, `${jobId}.json`);
+		const startedAt = Date.now();
+		let lastOutputAt = startedAt;
+		let lastSize = 0;
+
+		const fd = openSync(logPath, "w");
+		const child = spawn("bash", ["-c", WRAPPER_SCRIPT], {
+			cwd,
+			env: {
+				...process.env,
+				PI_BG_CMD: command,
+				PI_BG_JOB_ID: jobId,
+				PI_BG_BATCH_ID: batchId,
+				PI_BG_DONE_DIR: DONE_DIR,
+				PI_BG_EVENTS_FILE: EVENTS_PATH,
+			},
+			stdio: ["ignore", fd, fd],
+			detached: true,
+		});
+		closeSync(fd);
+
+		return await new Promise((resolveDone) => {
+			let settled = false;
+			let promoted = false;
+			let exitCode: number | null = null;
+			let exitSignal: string | null = null;
+			let timer: ReturnType<typeof setInterval> | null = null;
+
+			const cleanupTimers = () => {
+				if (timer) {
+					clearInterval(timer);
+					timer = null;
+				}
+				signal?.removeEventListener("abort", onAbort);
+			};
+
+			const cleanupTempFiles = () => {
+				for (const p of [logPath, donePath]) {
+					try {
+						if (existsSync(p)) unlinkSync(p);
+					} catch {
+						// ignore
+					}
+				}
+			};
+
+			const finishFg = (code: number | null, sig: string | null) => {
+				if (settled || promoted) return;
+				settled = true;
+				cleanupTimers();
+				const fullText = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
+				cleanupTempFiles();
+				const ok = code === 0 && !sig;
+				const text = ok
+					? fullText || "(no output)"
+					: `${fullText}${fullText && !fullText.endsWith("\n") ? "\n" : ""}\nCommand exited with ${sig ? `signal ${sig}` : `code ${code ?? 1}`}`;
+				resolveDone({
+					content: [{ type: "text", text }],
+					details: { exitCode: code, signal: sig, autoBackgrounded: false },
+					isError: !ok,
+				});
+			};
+
+			const promoteToBg = () => {
+				if (settled || promoted) return;
+				promoted = true;
+				settled = true;
+				cleanupTimers();
+
+				startDoneWatcher();
+				const batch: BatchRecord = {
+					id: batchId,
+					notify: "batch",
+					jobIds: [jobId],
+					notifiedComplete: false,
+					createdAt: startedAt,
+				};
+				const firstLine = command.split("\n").find((l) => l.trim().length > 0)?.trim() ?? "bash";
+				const name = `fg-auto:${firstLine.slice(0, 36)}`;
+				const record: JobRecord = {
+					id: jobId,
+					batchId,
+					name,
+					command,
+					cwd,
+					logPath,
+					pid: child.pid ?? null,
+					status: "running",
+					exitCode: null,
+					signal: null,
+					startedAt,
+					finishedAt: null,
+					killOnShutdown: false,
+					lastLogSize: lastSize,
+					lastActivityAt: lastOutputAt,
+				};
+				batches.set(batchId, batch);
+				jobs.set(jobId, record);
+				saveBatchManifest(batch, jobs);
+				child.unref();
+
+				const now = Date.now();
+				const health = inspectJobHealth(record.pid, logPath);
+				const tail = readTail(logPath, TAIL_BYTES);
+				const text = [
+					`[bg-jobs: auto-backgrounded after ${formatDuration(now - lastOutputAt)} of silence — process STILL RUNNING, NOT killed]`,
+					`- jobId: ${jobId} | batchId: ${batchId} | pid: ${record.pid ?? "?"}`,
+					`- elapsed: ${formatDuration(now - startedAt)} | silent: ${formatDuration(now - lastOutputAt)} | log: ${logPath}`,
+					`- health:\n${health.summary}`,
+					`- tail:\n${tail}`,
+					`Next step:`,
+					`- If healthy & working (e.g. active CPU / compiler / remote wait), proceed with independent work or end your turn — bg-jobs will wake you automatically when ${jobId} finishes.`,
+					`- If stuck or deadlocked (e.g. 0% CPU on a fast test), inspect or terminate the whole process tree cleanly with bg_cancel(jobId="${jobId}").`,
+				].join("\n");
+
+				flushPendingNotifications(false);
+
+				resolveDone({
+					content: [{ type: "text", text }],
+					details: {
+						autoBackgrounded: true,
+						jobId,
+						batchId,
+						pid: record.pid,
+						logPath,
+						totalCpu: health.totalCpu,
+						liveProcesses: health.live.length,
+					},
+					isError: false,
+				});
+			};
+
+			const onAbort = () => {
+				if (settled || promoted) return;
+				settled = true;
+				cleanupTimers();
+				const pid = child.pid ?? null;
+				void (async () => {
+					if (pid) {
+						try {
+							await terminateTree(pid, { graceMs: 1500, killWaitMs: 500 });
+						} catch {
+							// ignore
+						}
+					}
+					const partial = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
+					cleanupTempFiles();
+					resolveDone({
+						content: [{ type: "text", text: `${partial}${partial ? "\n" : ""}Command aborted.` }],
+						details: { aborted: true },
+						isError: true,
+					});
+				})();
+			};
+
+			if (signal?.aborted) {
+				onAbort();
+				return;
+			}
+			signal?.addEventListener("abort", onAbort, { once: true });
+
+			child.on("error", () => {
+				if (promoted) {
+					const rec = jobs.get(jobId);
+					if (rec && rec.status === "running") {
+						rec.status = "failed";
+						rec.exitCode = -1;
+						rec.finishedAt = Date.now();
+						onJobFinished(rec);
+					}
+					return;
+				}
+				finishFg(-1, null);
+			});
+
+			child.on("exit", (code, sig) => {
+				exitCode = code;
+				exitSignal = sig;
+				if (promoted) {
+					const rec = jobs.get(jobId);
+					if (rec && rec.status === "running") {
+						rec.exitCode = code;
+						rec.signal = sig;
+						rec.status = code === 0 ? "done" : "failed";
+						rec.finishedAt = Date.now();
+						onJobFinished(rec);
+					}
+					return;
+				}
+				finishFg(code, sig);
+			});
+
+			timer = setInterval(() => {
+				if (settled) return;
+				try {
+					if (existsSync(logPath)) {
+						const st = statSync(logPath);
+						if (st.size !== lastSize) {
+							lastSize = st.size;
+							lastOutputAt = Date.now();
+							if (onUpdate) {
+								onUpdate({ content: [{ type: "text", text: readTail(logPath, TAIL_BYTES) }] });
+							}
+						}
+					}
+				} catch {
+					// ignore transient stat error
+				}
+				if (silenceMs > 0 && Date.now() - lastOutputAt >= silenceMs && exitCode === null && exitSignal === null) {
+					promoteToBg();
+				}
+			}, pollMs);
+			timer.unref?.();
+		});
+	}
+
+	// Expose executor on globalThis so tool-order.ts delegates `bash` cleanly after its DAG barrier.
+	(globalThis as Record<symbol, unknown>)[BG_JOBS_BASH_EXECUTOR_SYMBOL] = executeBashAutoBg;
+
 	// 2. First-class parallel event-driven launcher.
 	pi.registerTool({
 		name: "bg_spawn",
@@ -769,6 +1130,12 @@ export default function (pi: ExtensionAPI) {
 					cwd: Type.Optional(Type.String({ description: "Working directory (defaults to session cwd)" })),
 					logPath: Type.Optional(
 						Type.String({ description: "Optional explicit path to redirect combined stdout/stderr" }),
+					),
+					stallAfterSeconds: Type.Optional(
+						Type.Number({
+							description:
+								"Optional non-destructive stall wake threshold in seconds (default off). If the job's log stays silent this long, sends a wake notice with CPU%/process-tree health snapshot without killing the job, backing off 2x each time.",
+						}),
 					),
 				}),
 				{ minItems: 1, description: "One or more commands to run concurrently" },
@@ -842,6 +1209,13 @@ export default function (pi: ExtensionAPI) {
 					startedAt: Date.now(),
 					finishedAt: null,
 					killOnShutdown,
+					stallAfterMs:
+						typeof spec.stallAfterSeconds === "number" && spec.stallAfterSeconds > 0
+							? Math.round(spec.stallAfterSeconds * 1000)
+							: undefined,
+					stallNotices: 0,
+					lastLogSize: 0,
+					lastActivityAt: Date.now(),
 				};
 				jobs.set(jobId, record);
 				batch.jobIds.push(jobId);
@@ -870,6 +1244,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			saveBatchManifest(batch, jobs);
+			flushPendingNotifications(false);
 
 			const summary = [
 				`Started batch ${batchId} (${started.length} job${started.length === 1 ? "" : "s"}, notify=${notify}, restart-safe=${!killOnShutdown}):`,
@@ -894,6 +1269,9 @@ export default function (pi: ExtensionAPI) {
 			batchId: Type.Optional(Type.String({ description: "Filter to a specific batchId" })),
 			jobId: Type.Optional(Type.String({ description: "Filter to a specific jobId" })),
 			includeTail: Type.Optional(Type.Boolean({ description: "Include last 4 KB of each job log (default false)" })),
+			includeHealth: Type.Optional(
+				Type.Boolean({ description: "Include live process-tree CPU%/state snapshot for running jobs (default true)" }),
+			),
 		}),
 		async execute(_toolCallId, params) {
 			reconcileFromDisk();
@@ -912,9 +1290,14 @@ export default function (pi: ExtensionAPI) {
 				return { content: [{ type: "text", text: "No matching background jobs." }], details: { count: 0 } };
 			}
 
+			const includeHealth = params.includeHealth !== false;
 			const parts: string[] = [];
 			for (const j of list) {
 				parts.push(formatJobLine(j));
+				if (includeHealth && j.status === "running") {
+					const health = inspectJobHealth(j.pid, j.logPath);
+					parts.push(`  health:\n${health.summary}`);
+				}
 				if (params.includeTail) {
 					parts.push("```text\n" + readTail(j.logPath) + "\n```");
 				}
@@ -1067,6 +1450,9 @@ export default function (pi: ExtensionAPI) {
 		disposed = true;
 		stopWatchers();
 		activeCtx = null;
+		if ((globalThis as Record<symbol, unknown>)[BG_JOBS_BASH_EXECUTOR_SYMBOL] === executeBashAutoBg) {
+			delete (globalThis as Record<symbol, unknown>)[BG_JOBS_BASH_EXECUTOR_SYMBOL];
+		}
 		for (const j of jobs.values()) {
 			if (j.killOnShutdown && j.status === "running" && j.pid) {
 				try {

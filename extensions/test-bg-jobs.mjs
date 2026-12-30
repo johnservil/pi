@@ -63,7 +63,7 @@ const home = mkdtempSync(path.join(os.tmpdir(), "bg-jobs-test-"));
 process.env.HOME = home;
 const jiti = createJiti(import.meta.url, { alias });
 const mod = await jiti.import(path.join(here, "bg-jobs.ts"));
-const { processTable, protectedPids, jobTree, terminateTree } = mod;
+const { processTable, protectedPids, jobTree, terminateTree, inspectJobHealth, BG_JOBS_BASH_EXECUTOR_SYMBOL } = mod;
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const timeoutBin = ["timeout", "gtimeout"].find((name) => {
@@ -213,6 +213,111 @@ test("bg_spawn then bg_cancel: the tool ends the tree and says so", { skip: !tim
 	for (const message of sent) assert.doesNotMatch(message, /\[failed\] held/, message);
 	const again = await tools.bg_cancel.execute("t3", { batchId }, undefined, undefined, ctx);
 	assert.equal(again.content[0].text, "No running matching jobs to cancel.");
+	await handlers.session_shutdown?.({}, ctx);
+});
+
+test("auto-backgrounding: fast bash completes normally, silent bash promotes live without killing, chatty bash stays foreground", async () => {
+	const tools = {};
+	const handlers = {};
+	const sent = [];
+	mod.default({
+		registerTool: (def) => { tools[def.name] = def; },
+		registerCommand: () => {},
+		on: (name, handler) => { handlers[name] = handler; },
+		sendMessage: (message) => { sent.push(typeof message === "string" ? message : JSON.stringify(message)); },
+	});
+	const ctx = { cwd: home, hasUI: false, ui: { notify() {}, setStatus() {} } };
+	await handlers.session_start?.({}, ctx);
+
+	const execBash = globalThis[BG_JOBS_BASH_EXECUTOR_SYMBOL];
+	assert.equal(typeof execBash, "function", "bg-jobs registers bash executor symbol for tool-order");
+
+	// 1. Fast foreground bash completes normally and returns stdout.
+	const fast = await execBash("fg1", { command: "echo fast-ok" }, undefined, undefined, ctx, { silenceMs: 800, pollMs: 50 });
+	assert.equal(fast.isError, false);
+	assert.equal(fast.details.autoBackgrounded, false);
+	assert.match(fast.content[0].text, /fast-ok/);
+
+	// 2. Chatty foreground bash emitting output every 180ms stays in foreground past 600ms silence threshold.
+	const chatty = await execBash(
+		"fg2",
+		{ command: "for i in 1 2 3 4 5; do echo tick-$i; sleep 0.18; done # bg-jobs: sleep-ok" },
+		undefined,
+		undefined,
+		ctx,
+		{ silenceMs: 650, pollMs: 50 },
+	);
+	assert.equal(chatty.isError, false);
+	assert.equal(chatty.details.autoBackgrounded, false);
+	assert.match(chatty.content[0].text, /tick-5/);
+
+	// 3. Silent foreground bash auto-backgrounds on silence WITHOUT killing the live process!
+	const silent = await execBash(
+		"fg3",
+		{ command: "echo started-silent; sleep 30 # bg-jobs: sleep-ok" },
+		undefined,
+		undefined,
+		ctx,
+		{ silenceMs: 600, pollMs: 50 },
+	);
+	assert.equal(silent.isError, false);
+	assert.equal(silent.details.autoBackgrounded, true);
+	assert.match(silent.content[0].text, /STILL RUNNING, NOT killed/);
+	assert.match(silent.content[0].text, /total CPU/);
+	assert.match(silent.content[0].text, /started-silent/);
+	const { jobId, pid } = silent.details;
+	assert.ok(pid > 0 && alive(pid), `promoted process pid=${pid} must still be alive`);
+
+	// Health snapshot & bg_status both see the live promoted job.
+	const health = inspectJobHealth(pid, silent.details.logPath);
+	assert.ok(health.live.length >= 1, "inspectJobHealth reports live process tree");
+	const st = await tools.bg_status.execute("fg4", { jobId }, undefined, undefined, ctx);
+	assert.match(st.content[0].text, /\[running\]/);
+	assert.match(st.content[0].text, /total CPU/);
+
+	// Cancel cleanly via bg_cancel.
+	const cancel = await tools.bg_cancel.execute("fg5", { jobId }, undefined, undefined, ctx);
+	assert.notEqual(cancel.isError, true, cancel.content[0].text);
+	assert.equal(alive(pid), false, "cancelled promoted job is gone");
+
+	// 4. Optional non-destructive stallAfterSeconds on bg_spawn wakes with health snapshot without killing.
+	const stallBefore = sent.length;
+	const spawned = await tools.bg_spawn.execute(
+		"fg6",
+		{
+			jobs: [
+				{
+					name: "stall-test",
+					command: "echo stall-start; sleep 2.2; echo stall-done # bg-jobs: sleep-ok",
+					stallAfterSeconds: 0.6,
+				},
+			],
+		},
+		undefined,
+		undefined,
+		ctx,
+	);
+	const stallJobId = /job-[a-z0-9-]+/.exec(spawned.content[0].text)[0];
+	const stallPid = Number(/pid=(\d+)/.exec(spawned.content[0].text)[1]);
+	let sawStallNotice = false;
+	for (let i = 0; i < 40; i++) {
+		await sleep(100);
+		if (sent.slice(stallBefore).some((m) => m.includes("stall notice #1") && m.includes(stallJobId))) {
+			sawStallNotice = true;
+			break;
+		}
+	}
+	assert.ok(sawStallNotice, `expected non-destructive stall notice for ${stallJobId}; sent=${sent.slice(stallBefore).join(" | ")}`);
+	// Process was NOT killed by the stall notice — wait for it to finish cleanly with exit=0!
+	let sawDone = false;
+	for (let i = 0; i < 50; i++) {
+		await sleep(100);
+		if (!alive(stallPid) && sent.slice(stallBefore).some((m) => m.includes("[done]") && m.includes("stall-test"))) {
+			sawDone = true;
+			break;
+		}
+	}
+	assert.ok(sawDone, `stall-test should finish normally after stall notice without being killed`);
 	await handlers.session_shutdown?.({}, ctx);
 });
 

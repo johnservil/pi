@@ -36,7 +36,7 @@ Re-run later with `--plugins-only` to refresh extensions and defaults without re
 - **`no-giant-write.ts`:** Enforces safe per-call payload limits on `write`/`edit` (preventing SSE stream stalls) and registers `append_file` for chunked creation of large files.
 
 ### Execution safety, concurrency & recovery
-- **`bg-jobs.ts`:** Event-driven, restart-safe detached background jobs (`bg_spawn`, `bg_status`, `bg_cancel`) with wake-on-exit notifications, full descendant process-tree cancellation verified against survivors, and a guard against `sleep > 10s` polling loops.
+- **`bg-jobs.ts`:** Event-driven, restart-safe detached background jobs (`bg_spawn`, `bg_status`, `bg_cancel`) with wake-on-exit notifications, full descendant process-tree cancellation verified against survivors, live process-tree CPU%/state health snapshots, **non-destructive auto-backgrounding of silent foreground `bash` calls** (`PI_BG_AUTO_SILENCE_S`, default `150s`, opt-out `# bg-jobs: stay-fg` — never kills, promotes live to a `bg-jobs` handle with health snapshot), optional non-destructive `stallAfterSeconds` wake on `bg_spawn`, and a guard against `sleep > 10s` polling loops.
 - **`event-wake.ts`:** Zero-idle-token wake on GitHub assignments/comments/PR reviews (ETag `If-None-Match` / `304 Not Modified`) and local completion files (`fs.watch`), inactive until configured via `~/.pi/agent/event-wake.json`.
 - **`tool-order.ts`:** Dependency-orders parallel tool calls safely (overlapping independent reads/edits while serializing same-file hazards and write→bash chains).
 - **`turn-guard.ts`:** Cuts leaked fake `user`/`model` turn boundaries in Gemini replies before any invented tool call can execute.
