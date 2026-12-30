@@ -1621,7 +1621,7 @@ function parseChunkUsage(
 }
 
 // Upstream provider failure finish reasons that OpenAI-compatible gateways
-// (notably OpenRouter) sometimes normalize to `finish_reason: "stop"` while
+// (notably OpenRouter) normalize to `finish_reason: "stop"` or `"error"` while
 // forwarding the original reason in `choice.native_finish_reason`.
 const NATIVE_ERROR_FINISH_REASONS = new Set([
 	"MALFORMED_RESPONSE",
@@ -1650,16 +1650,20 @@ function mapStopReason(
 	rawStopReason?: string;
 } {
 	if (reason === null) return { stopReason: "stop" };
+	if (
+		(reason === "stop" || reason === "end" || reason === "error") &&
+		nativeReason &&
+		NATIVE_ERROR_FINISH_REASONS.has(nativeReason.toUpperCase())
+	) {
+		return {
+			stopReason: "error",
+			errorMessage: `Provider native_finish_reason: ${nativeReason}`,
+			rawStopReason: nativeReason,
+		};
+	}
 	switch (reason) {
 		case "stop":
 		case "end":
-			if (nativeReason && NATIVE_ERROR_FINISH_REASONS.has(nativeReason.toUpperCase())) {
-				return {
-					stopReason: "error",
-					errorMessage: `Provider native_finish_reason: ${nativeReason}`,
-					rawStopReason: nativeReason,
-				};
-			}
 			return { stopReason: "stop" };
 		case "length":
 			return { stopReason: "length" };
