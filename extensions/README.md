@@ -35,11 +35,17 @@ Re-run later with `--plugins-only` to refresh extensions and defaults without re
 - **`image-budget.ts`:** Bounds total base64 image payload bytes carried across turns so large screenshots/images cannot trigger HTTP 413 errors.
 - **`no-giant-write.ts`:** Enforces safe per-call payload limits on `write`/`edit` (preventing SSE stream stalls) and registers `append_file` for chunked creation of large files.
 
-### Execution safety & recovery
+### Execution safety, concurrency & recovery
+- **`bg-jobs.ts`:** Event-driven, restart-safe detached background jobs (`bg_spawn`, `bg_status`, `bg_cancel`) with wake-on-exit notifications, full descendant process-tree cancellation verified against survivors, and a guard against `sleep > 10s` polling loops.
+- **`event-wake.ts`:** Zero-idle-token wake on GitHub assignments/comments/PR reviews (ETag `If-None-Match` / `304 Not Modified`) and local completion files (`fs.watch`), inactive until configured via `~/.pi/agent/event-wake.json`.
 - **`tool-order.ts`:** Dependency-orders parallel tool calls safely (overlapping independent reads/edits while serializing same-file hazards and write→bash chains).
-- **`keep-going.ts`:** Auto-resumes opt-in autonomous sessions (listed in `~/.pi/agent/keep-going.sessions`) on transient provider errors while skipping non-retryable HTTP 413 errors.
+- **`turn-guard.ts`:** Cuts leaked fake `user`/`model` turn boundaries in Gemini replies before any invented tool call can execute.
+- **`keep-going.ts`:** Auto-resumes opt-in autonomous sessions (`/keep-going on|off|status`, persisted in `~/.pi/agent/keep-going.sessions`, surfaced in the UI status bar when active) on transient provider errors while skipping non-retryable HTTP 413 errors.
 - **`empty-stop-guard.ts`:** Recovers cleanly if a model ends a turn with an empty response.
-- **`runaway-guard.ts`:** Detects and stops runaway repetitive edit/retry loops.
+- **`runaway-guard.ts`:** Aborts runaway whitespace/malformed tool-call loops mid-stream and truncates oversized rejected-argument error payloads.
+
+### Themes (`extensions/themes/`, installed into `~/.pi/agent/themes/`)
+- **`solarized-dark.json`** and **`solarized-light.json`:** Ethan Schoonover's Solarized palette for Pi (all strict schema tokens + HTML export backgrounds). Choose via `/settings` → **Theme** (or automatic light/dark switching with `"theme": "solarized-light/solarized-dark"` or `pi --use-theme solarized-light/solarized-dark`).
 
 ### Model providers & transport
 - **`nanogpt.ts`:** First-class [NanoGPT](https://nano-gpt.com/) provider (`NANOGPT_API_KEY`) with live catalog refresh (`/api/v1/models?detailed=true`), native Anthropic Messages API (`https://api.nano-gpt.com/api`, 1-hour prompt caching + adaptive thinking) for `anthropic/*` Claude models, OpenAI Chat Completions (`https://api.nano-gpt.com/api/v1`) with reasoning effort mapping for all other models, and transparent 5:1 gzip upload compression on >= 4 KiB JSON POST bodies.

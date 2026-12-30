@@ -26,7 +26,7 @@
 // To install, copy this file to ~/.pi/agent/extensions/keep-going.ts and run
 // /reload. Tests: node test-keep-going.mjs.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -89,6 +89,15 @@ export default function (pi: ExtensionAPI) {
     timer = undefined;
   };
 
+  const updateUiStatus = (ctx: ExtensionContext) => {
+    if (!ctx.hasUI || typeof ctx.ui?.setStatus !== "function") return;
+    if (optedIn(ctx)) {
+      ctx.ui.setStatus("keep-going", there(NO_NUDGES) ? "keep-going:on(no-nudges)" : "keep-going:on");
+    } else {
+      ctx.ui.setStatus("keep-going", undefined);
+    }
+  };
+
   // One line per start or reload, so that a later look at the log can tell
   // which code a session runs and what the switches were.
   pi.on("session_start", async (event, ctx) => {
@@ -98,6 +107,7 @@ export default function (pi: ExtensionAPI) {
     } catch {
       // The line is still worth writing without the id.
     }
+    updateUiStatus(ctx);
     log(
       `loaded version ${VERSION} (${event.reason}) in session ${id}: ` +
         `${optedIn(ctx) ? "retries after an error are on" : "not active here"}; ` +
@@ -105,6 +115,49 @@ export default function (pi: ExtensionAPI) {
         `nudges ${there(NO_NUDGES) ? "off (keep-going.no-nudges)" : "on"}`,
     );
   });
+
+  if (typeof pi.registerCommand === "function") {
+    pi.registerCommand("keep-going", {
+      description: "Show or toggle keep-going auto-resume for this session (on|off|status)",
+      handler: async (args, ctx) => {
+        const sub = (args ?? "").trim().toLowerCase() || "status";
+        const id = ctx.sessionManager.getSessionId();
+        const readIds = () =>
+          existsSync(SESSIONS)
+            ? readFileSync(SESSIONS, "utf-8")
+                .split("\n")
+                .map((l) => l.trim())
+                .filter(Boolean)
+            : [];
+        if (sub === "on") {
+          mkdirSync(AGENT, { recursive: true });
+          const ids = readIds();
+          if (!ids.includes(id)) {
+            ids.push(id);
+            writeFileSync(SESSIONS, `${ids.join("\n")}\n`, "utf-8");
+          }
+          updateUiStatus(ctx);
+          if (ctx.hasUI) ctx.ui.notify(`keep-going: enabled for session ${id}`, "info");
+        } else if (sub === "off") {
+          cancel();
+          if (existsSync(SESSIONS)) {
+            const ids = readIds().filter((x) => x !== id);
+            writeFileSync(SESSIONS, ids.length ? `${ids.join("\n")}\n` : "", "utf-8");
+          }
+          updateUiStatus(ctx);
+          if (ctx.hasUI) ctx.ui.notify(`keep-going: disabled for session ${id}`, "info");
+        } else {
+          const active = optedIn(ctx);
+          const msg =
+            `keep-going (${id}): ${active ? "ACTIVE" : "inactive"}` +
+            ` · global off=${there(OFF) ? "yes" : "no"}` +
+            ` · nudges=${there(NO_NUDGES) ? "off" : "on"}` +
+            ` (use /keep-going on|off)`;
+          if (ctx.hasUI) ctx.ui.notify(msg, "info");
+        }
+      },
+    });
+  }
 
   pi.on("input", async (event) => {
     if (event.source !== "extension") {

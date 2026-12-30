@@ -129,11 +129,14 @@ fi
 
 echo "==> Installing extensions into $EXT_DIR (provider: $PROVIDER)"
 for ext in \
+	bg-jobs.ts \
+	event-wake.ts \
 	image-budget.ts \
 	keep-going.ts \
 	empty-stop-guard.ts \
 	no-giant-write.ts \
 	tool-order.ts \
+	turn-guard.ts \
 	runaway-guard.ts \
 	quiet-transcript.ts \
 	keep-scrollback.ts \
@@ -141,6 +144,15 @@ for ext in \
 do
 	cp "$SRC_EXT/$ext" "$EXT_DIR/$ext"
 done
+
+if [ -d "$SRC_EXT/themes" ]; then
+	THEME_DIR="$AGENT_DIR/themes"
+	mkdir -p "$THEME_DIR"
+	echo "==> Installing themes into $THEME_DIR (solarized-dark, solarized-light)"
+	for th in "$SRC_EXT/themes"/*.json; do
+		[ -f "$th" ] && cp "$th" "$THEME_DIR/$(basename "$th")"
+	done
+fi
 
 if [ "$PROVIDER" = "nanogpt" ] || [ "$PROVIDER" = "both" ]; then
 	cp "$SRC_EXT/nanogpt.ts" "$EXT_DIR/nanogpt.ts"
