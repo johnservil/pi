@@ -184,6 +184,8 @@ export class ModelRuntime implements Models {
 	private readonly modelsPath: string | undefined;
 	private readonly modelNetworkEnabled: boolean;
 	private config: ModelConfig;
+	private readonly modelListeners = new Set<() => void>();
+	private readonly suppliedModels = new WeakSet<Model<Api>>();
 	private snapshot: ModelRuntimeSnapshot = {
 		all: [],
 		available: [],
@@ -331,13 +333,28 @@ export class ModelRuntime implements Models {
 		this.updateModelSnapshot();
 	}
 
+	/** Call `listener` each time the model list was built anew, also after an asynchronous refresh. */
+	onModelsUpdated(listener: () => void): () => void {
+		this.modelListeners.add(listener);
+		return () => {
+			this.modelListeners.delete(listener);
+		};
+	}
+
+	/** Whether this very object was in the model list at some time, unlike a model that a caller made. */
+	hasSupplied(model: Model<Api>): boolean {
+		return this.suppliedModels.has(model);
+	}
+
 	private updateModelSnapshot(): void {
 		const all = [...this.models.getModels()];
+		for (const model of all) this.suppliedModels.add(model);
 		this.snapshot = {
 			...this.snapshot,
 			all,
 			available: all.filter((model) => this.snapshot.configuredProviders.has(model.provider)),
 		};
+		for (const listener of this.modelListeners) listener();
 	}
 
 	private async runAvailabilityRefresh(seq: number, errorSeq: number, signal: AbortSignal): Promise<void> {
