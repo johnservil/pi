@@ -151,7 +151,13 @@ export const SEEDED_MODELS: readonly NanoGptModelConfig[] = [
 		},
 		contextWindow: 922_000,
 		maxTokens: 128_000,
-		compat: { thinkingFormat: "openrouter" },
+		compat: {
+			thinkingFormat: "openrouter",
+			supportsStore: false,
+			supportsDeveloperRole: false,
+			supportsLongCacheRetention: false,
+			promptCacheKeyMode: "disabled",
+		},
 	},
 	{
 		type: "chat",
@@ -165,7 +171,13 @@ export const SEEDED_MODELS: readonly NanoGptModelConfig[] = [
 		cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
 		contextWindow: 983_040,
 		maxTokens: 65_536,
-		compat: { thinkingFormat: "openrouter" },
+		compat: {
+			thinkingFormat: "openrouter",
+			supportsStore: false,
+			supportsDeveloperRole: false,
+			supportsLongCacheRetention: false,
+			promptCacheKeyMode: "disabled",
+		},
 	},
 ];
 
@@ -281,8 +293,18 @@ export function mapCatalogEntry(
 		if (cacheRead > 0 || cacheWrite > 0 || has1h) {
 			promptCache = { short: 300, ...(has1h ? { long: 3600 } : {}) };
 		}
-	} else if (reasoning) {
-		compat.thinkingFormat = "openrouter";
+	} else {
+		// NanoGPT's OpenAI-compatible chat completions endpoint rejects OpenAI-specific
+		// prompt_cache_key / prompt_cache_retention / store parameters on models whose
+		// upstream routes do not advertise them (e.g. google/gemini-4-neon returns 400
+		// unsupported_parameter for prompt_cache_key when PI_CACHE_RETENTION=long).
+		compat.supportsStore = false;
+		compat.supportsDeveloperRole = false;
+		compat.supportsLongCacheRetention = false;
+		compat.promptCacheKeyMode = "disabled";
+		if (reasoning) {
+			compat.thinkingFormat = "openrouter";
+		}
 	}
 
 	return {

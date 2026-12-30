@@ -55,8 +55,35 @@ describe("nanogpt provider extension", () => {
 		assert.equal(m.api, "openai-completions");
 		assert.equal(m.baseUrl, "https://api.nano-gpt.com/api/v1");
 		assert.deepEqual(m.thinkingLevelMap, { off: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh" });
-		assert.deepEqual(m.compat, { thinkingFormat: "openrouter" });
+		assert.deepEqual(m.compat, {
+			supportsStore: false,
+			supportsDeveloperRole: false,
+			supportsLongCacheRetention: false,
+			promptCacheKeyMode: "disabled",
+			thinkingFormat: "openrouter",
+		});
 		assert.equal(m.cost.cacheRead, 0.15);
+	});
+
+	it("disables OpenAI-only prompt_cache_key/store/long-retention on all seeded and mapped openai-completions models", () => {
+		for (const m of SEEDED_MODELS) {
+			if (m.api === "openai-completions") {
+				assert.equal(m.compat?.promptCacheKeyMode, "disabled", m.id);
+				assert.equal(m.compat?.supportsLongCacheRetention, false, m.id);
+				assert.equal(m.compat?.supportsStore, false, m.id);
+				assert.equal(m.compat?.supportsDeveloperRole, false, m.id);
+			}
+		}
+		const plain = mapCatalogEntry({
+			id: "deepseek/deepseek-chat",
+			capabilities: { reasoning: false, tool_calling: true },
+		});
+		assert.ok(plain);
+		assert.equal(plain.compat?.promptCacheKeyMode, "disabled");
+		assert.equal(plain.compat?.supportsLongCacheRetention, false);
+		assert.equal(plain.compat?.supportsStore, false);
+		assert.equal(plain.compat?.supportsDeveloperRole, false);
+		assert.equal(plain.compat?.thinkingFormat, undefined);
 	});
 
 	it("maps tiered high-context pricing accurately for GPT 6.3 Astra", () => {
