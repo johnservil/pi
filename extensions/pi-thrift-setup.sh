@@ -50,7 +50,10 @@ settings["showCacheMissNotices"] = True
 settings["cacheWarming"] = "idle"  # keep the cache warm between runs: a refresh costs a cache read, a miss the whole context
 json.dump(settings, open(path, "w"), indent=2)
 EOF
-# The one-hour cache, for every shell pi may start from.
+# The one-hour cache, for every shell pi may start from (including creating ~/.zshrc on fresh macOS/zsh accounts).
+if [ "$(basename "${SHELL:-}")" = "zsh" ] || [ "$(uname -s)" = "Darwin" ]; then
+	[ -f "$HOME/.zshrc" ] || : > "$HOME/.zshrc"
+fi
 for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
 	[ -f "$rc" ] || [ "$rc" = "$HOME/.profile" ] || continue
 	grep -q "PI_CACHE_RETENTION" "$rc" 2>/dev/null || printf '\n# pi: the one-hour prompt cache (pi-thrift-setup.sh)\nexport PI_CACHE_RETENTION=long\n' >> "$rc"

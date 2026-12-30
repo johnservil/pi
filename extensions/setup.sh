@@ -177,8 +177,11 @@ with open(tmp, "w", encoding="utf-8") as f:
 os.replace(tmp, path)
 EOF
 
-# 5. Ensure $BIN_DIR is on PATH in shell rc files when installing pi
-if [ "$PLUGINS_ONLY" -eq 0 ]; then
+# 5. Ensure $BIN_DIR is on PATH in shell rc files (creating ~/.zshrc on fresh macOS/zsh accounts)
+if [ "$PLUGINS_ONLY" -eq 0 ] || [ -x "$BIN_DIR/pi" ]; then
+	if [ "$(basename "${SHELL:-}")" = "zsh" ] || [ "$(uname -s)" = "Darwin" ]; then
+		[ -f "$HOME/.zshrc" ] || : > "$HOME/.zshrc"
+	fi
 	for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.profile"; do
 		[ -f "$rc" ] || [ "$rc" = "$HOME/.profile" ] || continue
 		if ! grep -q "$BIN_DIR" "$rc" 2>/dev/null; then
