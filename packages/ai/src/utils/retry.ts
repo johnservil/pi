@@ -161,6 +161,9 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"please retry your request",
 	// recursive: "Unable to process request. Repeat the request later."
 	"repeat the request later",
+	// Generic gateway/provider wording, e.g. NanoGPT / Google Gemini 4 Neon:
+	// "An error occurred while processing your request. Please try again later."
+	"please try again later",
 
 	// gRPC based providers (e.g. NVIDIA NIM)
 	"ResourceExhausted",
